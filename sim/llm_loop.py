@@ -61,11 +61,21 @@ Tools, and nothing else about the scene:
 - load() returns gripper actuator load. A large negative value means the jaws are squeezing.
 - preview(approach, close, lift) compiles those three gripper poses and prints the path. The arm does not move. Each pose is {"xyz": [x, y, z], "gripper": radians}. xyz is the gripper frame in the same frame pixel() uses. Increasing the gripper joint opens the jaws.
 - move_gripper(x, y, z, gripper) moves the gripper frame toward that pose. The turn then stops so you get the camera. The receipt is distance moved, stop reason, jaw opening, and load.
-- done() ends the session when the piece is held clear of the board.
-
-Pick up the chess piece in the wrist view and lift it clear of the board while the gripper is holding it.
+- done() ends the session when the task in the user message is finished.
 
 The first physical move is refused until preview has shown the approach, close, and lift. If the gripper misses a planned pose by more than 10 mm, that move stops and the camera comes back. Write a new preview and continue.
+"""
+
+PICKUP_TASK = (
+    "Pick up the chess piece in the wrist view and lift it clear of the board while the gripper is holding it. "
+    "Call done() when it is held clear."
+)
+
+MOVE_TASK = """Play this chess move and no other: {src} to {dst}.
+
+The piece standing on {src} is the one to move. {dst} is the square it must stand on when you finish. Measure both with pixel() before you grasp, and keep those points. If a square is not in the wrist view, preview a viewpoint with the jaw open and move there, then measure again.
+
+Set the piece down upright on the destination, base on the board, within about a centimeter of the square center, and back the gripper off so it is not touching that piece. Do not move any other piece. Grasp with a preview of approach, close, and lift. The piece does not sit on the gripper frame. After it is held, measure the piece and the destination again and shift the gripper so the piece, not the gripper frame, is over the square center. Preview that set-down before you carry it: approach above the square with the jaw still closed, lower until the piece base is on the board with the jaw closed, then open the jaw only enough to let go. A full swing of the jaw hits a neighbor. Measure once more. If the piece is still off the center, grasp it and set it down again. Back off and call done() once it is standing and the gripper has left it.
 """
 
 
@@ -517,10 +527,6 @@ class Session:
 
     def run(self, code: str) -> str:
         self.lines = []
-        for _, square in EPISODES:
-            if _square_in(code, square):
-                self.say("refused: the script names a board square")
-                return "\n".join(self.lines)
         banned = ("import ", "open(", "exec(", "eval(", "object_pose", "__", "subprocess", "breakpoint(")
         if any(token in code for token in banned):
             self.say("refused: the script asks for something outside the tools")
@@ -618,13 +624,14 @@ def judge(sim, body: str, z0: float) -> tuple[float, float, bool]:
     return lift, load, lift >= LIFT_M and load < -GRIP_LOAD_HELD
 
 
-def opening_text(session: Session) -> str:
+def opening_text(session: Session, task: str) -> str:
     grid = session.tool_depth()
     q = session.tool_encoders()
     load = session.tool_load()
     session.lines.clear()
     return (
-        "Wrist color image attached, "
+        task.strip()
+        + "\n\nWrist color image attached, "
         f"{IMG_W} by {IMG_H}.\n"
         f"encoders {json.dumps(q)}\n"
         f"load {load}\n"
@@ -633,14 +640,9 @@ def opening_text(session: Session) -> str:
     )
 
 
-def run_episode(body: str, square: str) -> dict:
-    assert_static_prompt()
-    label = f"{body}_{square}"
-    log_path = DEBUG_DIR / "llm_loop" / f"{label}_code.log"
-    frame_dir = DEBUG_DIR / "llm_loop" / f"{label}_code"
+def converse(sim, task: str, log_path: Path, frame_dir: Path, label: str) -> dict:
     frame_dir.mkdir(parents=True, exist_ok=True)
     log_path.write_text("")
-    sim, z0 = open_episode(body, square)
     session = Session(sim)
     t0 = time.perf_counter()
     messages = [
@@ -648,46 +650,42 @@ def run_episode(body: str, square: str) -> dict:
         {
             "role": "user",
             "content": [
-                {"type": "text", "text": opening_text(session)},
+                {"type": "text", "text": opening_text(session, task)},
                 {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{session.jpeg}"}},
             ],
         },
     ]
     error = None
     calls = 0
-    try:
-        for k in range(MAX_CALLS):
-            calls = k + 1
-            try:
-                reply = chat(for_api(messages))
-            except Exception as exc:  # noqa: BLE001 — the episode result is the failure
-                error = scrub(str(exc))
-                print(f"{label} call {calls} error {error}", flush=True)
-                break
-            code = extract_code(reply)
-            receipt = session.run(code)
-            session.capture()
-            (frame_dir / f"{k:02d}.jpg").write_bytes(base64.b64decode(session.jpeg))
-            record = {"call": calls, "code": code, "receipt": receipt, "stages": dict(session.stage)}
-            with log_path.open("a") as handle:
-                handle.write(json.dumps(record) + "\n")
-            print(f"{label} call {calls} stages {session.stage} physical {session.physical}", flush=True)
-            print(receipt, flush=True)
-            messages.append({"role": "assistant", "content": reply})
-            messages.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": receipt},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{session.jpeg}"}},
-                    ],
-                }
-            )
-            if session.model_done:
-                break
-        lift, load, ok = judge(sim, body, z0)
-    finally:
-        sim.close()
+    for k in range(MAX_CALLS):
+        calls = k + 1
+        try:
+            reply = chat(for_api(messages))
+        except Exception as exc:  # noqa: BLE001 — the episode result is the failure
+            error = scrub(str(exc))
+            print(f"{label} call {calls} error {error}", flush=True)
+            break
+        code = extract_code(reply)
+        receipt = session.run(code)
+        session.capture()
+        (frame_dir / f"{k:02d}.jpg").write_bytes(base64.b64decode(session.jpeg))
+        record = {"call": calls, "code": code, "receipt": receipt, "stages": dict(session.stage)}
+        with log_path.open("a") as handle:
+            handle.write(json.dumps(record) + "\n")
+        print(f"{label} call {calls} stages {session.stage} physical {session.physical}", flush=True)
+        print(receipt, flush=True)
+        messages.append({"role": "assistant", "content": reply})
+        messages.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": receipt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{session.jpeg}"}},
+                ],
+            }
+        )
+        if session.model_done:
+            break
     if session.model_done:
         why = "model called done"
     elif error:
@@ -696,12 +694,32 @@ def run_episode(body: str, square: str) -> dict:
         why = f"stopped after {calls} calls"
     else:
         why = "stopped"
+    return {
+        "session": session,
+        "calls": calls,
+        "why": why,
+        "time_s": round(time.perf_counter() - t0, 1),
+    }
+
+
+def run_episode(body: str, square: str) -> dict:
+    assert_static_prompt()
+    label = f"{body}_{square}"
+    log_path = DEBUG_DIR / "llm_loop" / f"{label}_code.log"
+    frame_dir = DEBUG_DIR / "llm_loop" / f"{label}_code"
+    sim, z0 = open_episode(body, square)
+    try:
+        turn = converse(sim, PICKUP_TASK, log_path, frame_dir, label)
+        lift, load, ok = judge(sim, body, z0)
+    finally:
+        sim.close()
+    session = turn["session"]
     row = {
         "episode": label,
         "done": bool(ok),
-        "why": why,
-        "time_s": round(time.perf_counter() - t0, 1),
-        "calls": calls,
+        "why": turn["why"],
+        "time_s": turn["time_s"],
+        "calls": turn["calls"],
         "preview": session.preview_shown,
         "stages": session.stage,
         "moves": session.moves,
@@ -713,6 +731,120 @@ def run_episode(body: str, square: str) -> dict:
     out.write_text(json.dumps(row, indent=2))
     print(json.dumps(row, indent=2), flush=True)
     return row
+
+
+def open_board():
+    from pickup import FULL_BOARD_XML
+
+    cfg = load_config()
+    world = Sim(xml_path=FULL_BOARD_XML, cfg=cfg)
+    ok, detail = camera_mount_ok(world)
+    if not ok:
+        world.close()
+        raise RuntimeError(f"wedge camera mismatch {detail}")
+    world.pose_arm_for_setup(vertical_seed(cfg))
+    world.step(max(1, int(round(0.2 / world.dt))))
+    robot = open_robot(world, "real")
+    try:
+        robot.object_pose("pawn_e2")
+    except GroundTruthAccess:
+        pass
+    else:
+        robot.close()
+        raise RuntimeError("real wall returned a piece pose")
+    return robot, cfg
+
+
+def score_uci(sim, cfg, occ: dict, snap: dict, uci: str) -> dict:
+    from evaluate_move import score_board_move
+
+    src, dst = uci[:2], uci[2:]
+    scored = score_board_move(world_of(sim), cfg, snap, occ.get(src), occ.get(dst), dst)
+    final = scored.get("mover_final") or {}
+    return {
+        "move": uci,
+        "placed": bool(scored["ok"]),
+        "error_mm": final.get("off_dest_mm"),
+        "z_mm": final.get("z_mm"),
+        "tilt_deg": final.get("tilt"),
+        "at_rest": final.get("at_rest"),
+        "robot_contact": final.get("robot_contact"),
+        "disturbed": scored["disturbed"],
+        "victim_gone": scored["victim_gone"],
+    }
+
+
+def play_moves(moves: list[str]) -> list[dict]:
+    from evaluate_move import board_snapshot
+
+    assert_static_prompt()
+    sim, cfg = open_board()
+    rows = []
+    try:
+        for uci in moves:
+            src, dst = uci[:2], uci[2:]
+            if src == dst:
+                raise ValueError(uci)
+            occ, snap = board_snapshot(world_of(sim), cfg)
+            if src not in occ:
+                rows.append({"move": uci, "placed": False, "error_mm": None, "why": "source square is empty"})
+                break
+            label = f"move_{uci}"
+            hint = ""
+            if uci == moves[0] and src in occ and dst not in occ:
+                hint = (
+                    "White pieces are the light ones nearest the arm. Black pieces are the dark ones on the far rank. "
+                    "A pawn directly in front of its own king is the e-file pawn.\n\n"
+                )
+            turn = converse(
+                sim,
+                hint + MOVE_TASK.format(src=src, dst=dst),
+                DEBUG_DIR / "llm_loop" / f"{label}_code.log",
+                DEBUG_DIR / "llm_loop" / label,
+                label,
+            )
+            scored = score_uci(sim, cfg, occ, snap, uci)
+            session = turn["session"]
+            row = scored | {
+                "why": turn["why"],
+                "time_s": turn["time_s"],
+                "calls": turn["calls"],
+                "physical": session.physical,
+                "log": str(DEBUG_DIR / "llm_loop" / f"{label}_code.log"),
+            }
+            rows.append(row)
+            print(json.dumps(row, indent=2), flush=True)
+            if not row["placed"]:
+                break
+    finally:
+        sim.close()
+    out = DEBUG_DIR / "llm_loop" / ("line_" + "_".join(moves) + ".json")
+    out.write_text(json.dumps(rows, indent=2))
+    return rows
+
+
+def replay_moves(moves: list[str], video: Path) -> Path:
+    from pickup import VideoRecorder
+
+    sim, _cfg = open_board()
+    rec = VideoRecorder(sim, video)
+    overview = sim.render("debug_overview", rec.width, rec.height)
+    side = sim.render("debug_side", rec.width, rec.height)
+    rec.frames.append(np.hstack([overview, side]))
+    sim.on_step = rec.grab
+    try:
+        for uci in moves:
+            log_path = DEBUG_DIR / "llm_loop" / f"move_{uci}_code.log"
+            codes = [json.loads(line)["code"] for line in log_path.read_text().splitlines() if line.strip()]
+            session = Session(sim)
+            for code in codes:
+                session.run(code)
+        sim.step(max(1, int(round(0.8 / sim.dt))))
+    finally:
+        rec.save()
+        sim.close()
+    print(f"video {video} frames {len(rec.frames)}", flush=True)
+    return video
 
 
 def check() -> int:
@@ -767,10 +899,27 @@ def parse_episode(text: str) -> tuple[str, str]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true", help="wiring and one guarded 10 mm move; no model call")
+    parser.add_argument("--move", action="append", default=None, help="uci move, repeated for a line")
+    parser.add_argument("--video", default="", help="mp4 path for a replay of --move")
+    parser.add_argument("--replay-only", action="store_true", help="record --video from saved --move logs")
     parser.add_argument("episodes", nargs="*", help="pawn_e7 pawn_f6")
     args = parser.parse_args()
     if args.check:
         return check()
+    if args.move and args.replay_only:
+        if not args.video:
+            print("replay needs --video")
+            return 2
+        replay_moves(args.move, Path(args.video))
+        return 0
+    if args.move:
+        if not os.environ.get("OPENAI_API_KEY"):
+            print("OPENAI_API_KEY is missing")
+            return 2
+        play_moves(args.move)
+        if args.video:
+            replay_moves(args.move, Path(args.video))
+        return 0
     if not os.environ.get("OPENAI_API_KEY"):
         print("OPENAI_API_KEY is missing")
         return 2
