@@ -611,8 +611,8 @@ def chat(messages: list) -> str:
     return content
 
 
-def judge(sim, z0: float) -> tuple[float, float, bool]:
-    z = float(world_of(sim).object_pose("queen")[0][2])
+def judge(sim, body: str, z0: float) -> tuple[float, float, bool]:
+    z = float(world_of(sim).object_pose(body)[0][2])
     lift = z - z0
     load = gripper_load(sim)
     return lift, load, lift >= LIFT_M and load < -GRIP_LOAD_HELD
@@ -633,13 +633,14 @@ def opening_text(session: Session) -> str:
     )
 
 
-def run_queen() -> dict:
+def run_episode(body: str, square: str) -> dict:
     assert_static_prompt()
-    log_path = DEBUG_DIR / "llm_loop" / "queen_d6_code.log"
-    frame_dir = DEBUG_DIR / "llm_loop" / "queen_d6_code"
+    label = f"{body}_{square}"
+    log_path = DEBUG_DIR / "llm_loop" / f"{label}_code.log"
+    frame_dir = DEBUG_DIR / "llm_loop" / f"{label}_code"
     frame_dir.mkdir(parents=True, exist_ok=True)
     log_path.write_text("")
-    sim, z0 = open_episode("queen", "d6")
+    sim, z0 = open_episode(body, square)
     session = Session(sim)
     t0 = time.perf_counter()
     messages = [
@@ -661,7 +662,7 @@ def run_queen() -> dict:
                 reply = chat(for_api(messages))
             except Exception as exc:  # noqa: BLE001 — the episode result is the failure
                 error = scrub(str(exc))
-                print(f"call {calls} error {error}", flush=True)
+                print(f"{label} call {calls} error {error}", flush=True)
                 break
             code = extract_code(reply)
             receipt = session.run(code)
@@ -670,7 +671,7 @@ def run_queen() -> dict:
             record = {"call": calls, "code": code, "receipt": receipt, "stages": dict(session.stage)}
             with log_path.open("a") as handle:
                 handle.write(json.dumps(record) + "\n")
-            print(f"call {calls} stages {session.stage} physical {session.physical}", flush=True)
+            print(f"{label} call {calls} stages {session.stage} physical {session.physical}", flush=True)
             print(receipt, flush=True)
             messages.append({"role": "assistant", "content": reply})
             messages.append(
@@ -684,7 +685,7 @@ def run_queen() -> dict:
             )
             if session.model_done:
                 break
-        lift, load, ok = judge(sim, z0)
+        lift, load, ok = judge(sim, body, z0)
     finally:
         sim.close()
     if session.model_done:
@@ -696,7 +697,7 @@ def run_queen() -> dict:
     else:
         why = "stopped"
     row = {
-        "episode": "queen_d6",
+        "episode": label,
         "done": bool(ok),
         "why": why,
         "time_s": round(time.perf_counter() - t0, 1),
@@ -708,7 +709,7 @@ def run_queen() -> dict:
         "lift_cm": round(lift * 100.0, 2),
         "gripper_load": round(load, 4),
     }
-    out = DEBUG_DIR / "llm_loop" / "queen_d6_code.json"
+    out = DEBUG_DIR / "llm_loop" / f"{label}_code.json"
     out.write_text(json.dumps(row, indent=2))
     print(json.dumps(row, indent=2), flush=True)
     return row
@@ -756,16 +757,26 @@ def check() -> int:
     return 0
 
 
+def parse_episode(text: str) -> tuple[str, str]:
+    body, _, square = text.partition("_")
+    if (body, square) not in EPISODES:
+        raise SystemExit(f"unknown episode {text}")
+    return body, square
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true", help="wiring and one guarded 10 mm move; no model call")
+    parser.add_argument("episodes", nargs="*", help="pawn_e7 pawn_f6")
     args = parser.parse_args()
     if args.check:
         return check()
     if not os.environ.get("OPENAI_API_KEY"):
         print("OPENAI_API_KEY is missing")
         return 2
-    run_queen()
+    chosen = [parse_episode(text) for text in args.episodes] or [("queen", "d6")]
+    for body, square in chosen:
+        run_episode(body, square)
     return 0
 
 
