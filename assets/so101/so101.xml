@@ -58,10 +58,6 @@
     <mesh file="motor_holder_so101_wrist_v1.stl"/>
     <mesh file="sts3215_03a_no_horn_v1.stl"/>
     <mesh file="base_so101_v2.stl"/>
-    <mesh file="moving_jaw_so101_gripper_v1.stl"/>
-    <mesh file="wrist_roll_follower_so101_camera_mount.stl"/>
-    <!-- Official SO-ARM D405 holder (TheRobotStudio). STL is millimeters. -->
-    <mesh name="Wrist_Roll_D405_Holder" file="Wrist_Roll_D405_Holder.stl" scale="0.001 0.001 0.001"/>
     <!-- Gripper collision meshes. -->
     <mesh maxhullvert="64" file="wrist_roll_follower_so101_gripper_part0_v1.stl"/>
     <mesh maxhullvert="64" file="moving_jaw_so101_gripper_part0_v1.stl"/>

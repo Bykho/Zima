@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import os
 import time
 from pathlib import Path
@@ -10,8 +9,6 @@ from pathlib import Path
 import pybullet as p
 import pybullet_data
 import yaml
-
-from fast import apply_config
 
 ROOT = Path(__file__).resolve().parents[1]
 JOINT_NAMES = [
@@ -36,7 +33,6 @@ class SimArm:
             fast = not gui
         if fast:
             os.environ.setdefault("ZIMA_SIM_FAST", "1")
-            apply_config(cfg)
 
         sim = cfg["sim"]
         if gui is None:
@@ -60,20 +56,15 @@ class SimArm:
         )
 
         self.joint_indices: dict[str, int] = {}
-        self._limits: dict[str, tuple[float, float]] = {}
         for i in range(p.getNumJoints(self.robot_id)):
             info = p.getJointInfo(self.robot_id, i)
             name = info[1].decode("utf-8")
             if name in JOINT_NAMES:
                 self.joint_indices[name] = i
-                self._limits[name] = (float(info[8]), float(info[9]))
 
         missing = [n for n in JOINT_NAMES if n not in self.joint_indices]
         if missing:
             raise RuntimeError(f"Missing joints in URDF: {missing}")
-
-    def joint_limits(self) -> dict[str, tuple[float, float]]:
-        return dict(self._limits)
 
     def reset_pose(self, positions: dict[str, float] | None = None):
         positions = positions or {n: 0.0 for n in JOINT_NAMES}
@@ -95,10 +86,6 @@ class SimArm:
                 force=force,
             )
 
-    def hold(self, positions: dict[str, float] | None = None):
-        positions = positions or self.joint_states()
-        self.set_joints(positions)
-
     def step(self, seconds: float = 0.02):
         dt = p.getPhysicsEngineParameters()["fixedTimeStep"]
         for _ in range(max(1, int(seconds / dt))):
@@ -109,15 +96,6 @@ class SimArm:
             name: p.getJointState(self.robot_id, idx)[0]
             for name, idx in self.joint_indices.items()
         }
-
-    def resolve_pose(self, pose_name: str) -> dict[str, float]:
-        from poses import load_all
-
-        poses = load_all()
-        if pose_name not in poses:
-            raise KeyError(f"Unknown pose '{pose_name}'. Available: {list(poses)}")
-        partial = poses[pose_name]
-        return {**self.joint_states(), **partial}
 
     def move_to(
         self,
@@ -159,35 +137,6 @@ class SimArm:
                     return True
         return False
 
-    def go_pose(self, pose_name: str, duration: float = 2.0) -> bool:
-        target = self.resolve_pose(pose_name)
-        dur = duration * 0.5 if pose_name == "gripper_closed" else duration
-        return self.move_to(target, duration=dur)
-
     def disconnect(self):
         p.disconnect(self.client)
 
-
-def smoke_test():
-    arm = SimArm(gui=False)
-    ok = arm.move_to({"shoulder_pan": 0.5, "gripper": 0.2}, duration=0.5)
-    states = arm.joint_states()
-    arm.reset_pose(load_config().get("poses", {}).get("home"))
-    for _ in range(60):
-        arm.hold()
-        arm.step(1 / 240)
-    drift = max(abs(arm.joint_states()[n] - load_config()["poses"]["home"][n]) for n in JOINT_NAMES)
-    arm.disconnect()
-    assert ok and abs(states["shoulder_pan"] - 0.5) < 0.05 and drift < 0.03
-    print("smoke test ok", f"drift={drift:.4f}")
-
-
-def main():
-    parser = argparse.ArgumentParser(description="SO-101 PyBullet sim smoke test")
-    parser.add_argument("--test", action="store_true", help="run smoke test (default)")
-    args = parser.parse_args()
-    smoke_test()
-
-
-if __name__ == "__main__":
-    main()
