@@ -55,74 +55,10 @@ sim:
     # Well beside the bowl. Fallen pieces are inserted here to stand up.
     reorient_nest: [0.22, -0.26, 0.024]
     yaw: 0.0
-    # ee_link: hover IK target (see board.py module doc)
-    ee_link: gripper_frame_link
-    ee_rpy: [3.14159, 0.0, 0.0]
-    show_grid: true
-    show_checker: true
-    show_markers: true
-    marker_radius: 0.012
-    marker_rgba: [0.95, 0.05, 0.05, 1.0]
-    show_pieces: true
-    start_fen: rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR
-    pick_hover: 0.09
-    gripper_travel_z: 0.132
-  grasp:
-    # ik_link: jaw contact point for descend/carry (see board.py module doc)
-    ik_link: gripper_link
-    descend_steps: 14
-    travel_steps: 10
-    travel_tolerance: 0.14
-    min_contact_points: 1
-    min_normal_force: 0.05
-    close_steps: 100
-    settle_steps: 40
-    gripper_force: 150.0
-    friction: 1.5
-    timeout_s: 4.0
   camera:
-    # RealSense D405 on official SO-ARM Wrist_Roll_D405_Holder (so101.xml).
-    # Wrist RGB-D backend is sim/sensor.py → generic RgbdObservation.
-    # MuJoCo pose is the XML camera; these fields are unused by the MJCF path.
-    mount_link: gripper_link
-    aim_link: gripper_frame_link
-    eye_xyz: [0.03, 0.05, -0.02]
-    # gripper_frame +X/+Y toward workspace (not -Z back into the arm)
-    target_xyz: [0.16, 0.13, 0.02]
-    up_link: gripper_link
-    up_local: [0.0, 1.0, 0.0]
-    look_at: offset  # or board_plane to aim at square under jaws
+    # Wrist RGB-D capture size. Pose and fovy come from so101.xml (jaw wedge).
     width: 320
     height: 240
-    fov: 75
-    preview_hz: 12
-    near: 0.01
-    far: 1.0
-  scan:
-    stride: 1
-    voxel: 0.003
-    far: 0.75
-    hover: 0.24
-    margin: 0.04
-    z_min: 0.015
-    z_max: 0.12
-    move_duration: 0.5
-    settle_steps: 8
-    squares: [a1, a8, h1, h8, e4]
-  locate:
-    hover: 0.28
-    squares: [e4, a1, a8, h1, h8]
-    move_duration: 0.5
-    settle_steps: 8
-    far: 0.85
-  voxels:
-    size: 0.004
-    z_clear: 0.008
-    z_max: 0.055
-    hover: 0.28
-    squares: [a1, a8, h1, h8]
-    stride: 1
-    far: 0.85
 
 joints:
   - shoulder_pan
@@ -138,22 +74,6 @@ poses:
     shoulder_lift: 0.0
     elbow_flex: 0.0
     wrist_flex: 0.0
-    wrist_roll: 0.0
-    gripper: 0.8
-  reach:
-    shoulder_pan: 0.6
-    shoulder_lift: -0.9
-    elbow_flex: 1.2
-    wrist_flex: -0.3
-    wrist_roll: 0.0
-    gripper: 0.8
-  gripper_closed:
-    gripper: 0.0
-  above_board:
-    shoulder_pan: 0.35
-    shoulder_lift: -0.55
-    elbow_flex: 0.85
-    wrist_flex: -0.35
     wrist_roll: 0.0
     gripper: 0.8
   # Rest / IK seed over d5/e5 with the EE at z=0.11 (jaw tips ~20 mm above a

@@ -1,31 +1,10 @@
-"""Keyboard helpers for sim/interact.py."""
+"""Keyboard helpers for sync.py run."""
 
 from __future__ import annotations
 
 from arm import JOINT_NAMES
 
-KEY_IS_DOWN = 1
-
 SELECT_KEYS = {ord(str(i)): i - 1 for i in range(1, 7)}
-
-# Hold keys → joint. Signs tuned from above_board over the chess board.
-BOARD_HOLD = (
-    (("a",), "shoulder_pan", -1),
-    (("d",), "shoulder_pan", 1),
-    (("i",), "shoulder_lift", -1),  # negative lift raises EE over board
-    (("k",), "shoulder_lift", 1),
-    (("w",), "elbow_flex", 1),
-    (("s",), "elbow_flex", -1),
-    (("q",), "gripper", 1),
-    (("e",), "gripper", -1),
-)
-
-ARROW_TO_JOINT = {
-    "up": ("wrist_flex", 1),
-    "down": ("wrist_flex", -1),
-    "left": ("wrist_roll", -1),
-    "right": ("wrist_roll", 1),
-}
 
 
 def clamp(v: float, lo: float, hi: float) -> float:
@@ -42,57 +21,6 @@ def nudge(
     out = dict(targets)
     out[joint] = clamp(targets[joint] + delta, lo, hi)
     return out
-
-
-def _held(keys: dict, code: int) -> bool:
-    return bool(keys.get(code, 0) & KEY_IS_DOWN)
-
-
-def apply_hold_controls(
-    keys: dict,
-    targets: dict[str, float],
-    limits: dict[str, tuple[float, float]],
-    step: float,
-    arrow_codes: dict[str, int] | None = None,
-) -> tuple[dict[str, float], bool]:
-    """A/D pan, I/K shoulder lift, W/S elbow, Q/E gripper, arrows wrist — all while held."""
-    arrow_codes = arrow_codes or {}
-    changed = False
-    out = dict(targets)
-
-    for chars, joint, sign in BOARD_HOLD:
-        codes = [ord(c) for c in chars] + [ord(c.upper()) for c in chars]
-        if any(_held(keys, c) for c in codes):
-            out = nudge(out, limits, joint, sign * step)
-            changed = True
-
-    for name, (joint, sign) in ARROW_TO_JOINT.items():
-        code = arrow_codes.get(name)
-        if code is not None and _held(keys, code):
-            out = nudge(out, limits, joint, sign * step)
-            changed = True
-
-    return out, changed
-
-
-def gripper_is_open(targets: dict[str, float]) -> bool:
-    return targets.get("gripper", 0.0) > 0.4
-
-
-def apply_fine_controls(
-    keys: dict,
-    targets: dict[str, float],
-    limits: dict[str, tuple[float, float]],
-    selected: int,
-    step: float,
-) -> tuple[dict[str, float], bool]:
-    """U/J nudge the selected joint (after picking with 1–6)."""
-    joint = JOINT_NAMES[selected]
-    if _held(keys, ord("u")) or _held(keys, ord("U")):
-        return nudge(targets, limits, joint, step), True
-    if _held(keys, ord("j")) or _held(keys, ord("J")):
-        return nudge(targets, limits, joint, -step), True
-    return targets, False
 
 
 def apply_key_event(
