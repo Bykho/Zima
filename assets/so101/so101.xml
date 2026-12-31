@@ -58,6 +58,47 @@
     <mesh file="motor_holder_so101_wrist_v1.stl"/>
     <mesh file="sts3215_03a_no_horn_v1.stl"/>
     <mesh file="base_so101_v2.stl"/>
+    <mesh file="base_so101_v2_hull0.stl"/>
+    <mesh file="base_so101_v2_hull1.stl"/>
+    <mesh file="base_so101_v2_hull2.stl"/>
+    <mesh file="base_so101_v2_hull3.stl"/>
+    <mesh file="base_motor_holder_so101_v1_hull0.stl"/>
+    <mesh file="base_motor_holder_so101_v1_hull1.stl"/>
+    <mesh file="base_motor_holder_so101_v1_hull2.stl"/>
+    <mesh file="base_motor_holder_so101_v1_hull3.stl"/>
+    <mesh file="rotation_pitch_so101_v1_hull0.stl"/>
+    <mesh file="rotation_pitch_so101_v1_hull1.stl"/>
+    <mesh file="rotation_pitch_so101_v1_hull2.stl"/>
+    <mesh file="rotation_pitch_so101_v1_hull3.stl"/>
+    <mesh file="rotation_pitch_so101_v1_hull4.stl"/>
+    <mesh file="rotation_pitch_so101_v1_hull5.stl"/>
+    <mesh file="rotation_pitch_so101_v1_hull6.stl"/>
+    <mesh file="rotation_pitch_so101_v1_hull7.stl"/>
+    <mesh file="rotation_pitch_so101_v1_hull8.stl"/>
+    <mesh file="rotation_pitch_so101_v1_hull9.stl"/>
+    <mesh file="motor_holder_so101_base_v1_hull0.stl"/>
+    <mesh file="motor_holder_so101_base_v1_hull1.stl"/>
+    <mesh file="motor_holder_so101_base_v1_hull2.stl"/>
+    <mesh file="motor_holder_so101_base_v1_hull3.stl"/>
+    <mesh file="motor_holder_so101_base_v1_hull4.stl"/>
+    <mesh file="motor_holder_so101_base_v1_hull5.stl"/>
+    <mesh file="motor_holder_so101_base_v1_hull6.stl"/>
+    <mesh file="motor_holder_so101_base_v1_hull7.stl"/>
+    <mesh file="upper_arm_so101_v1_hull0.stl"/>
+    <mesh file="upper_arm_so101_v1_hull1.stl"/>
+    <mesh file="upper_arm_so101_v1_hull2.stl"/>
+    <mesh file="upper_arm_so101_v1_hull3.stl"/>
+    <mesh file="upper_arm_so101_v1_hull4.stl"/>
+    <mesh file="upper_arm_so101_v1_hull5.stl"/>
+    <mesh file="d405_wedge_hull0.stl"/>
+    <mesh file="d405_wedge_hull1.stl"/>
+    <mesh file="d405_wedge_hull2.stl"/>
+    <mesh file="d405_wedge_hull3.stl"/>
+    <mesh file="d405_wedge_hull4.stl"/>
+    <mesh file="d405_wedge_hull5.stl"/>
+    <mesh file="d405_wedge_hull6.stl"/>
+    <mesh file="d405_wedge_hull7.stl"/>
+    <mesh file="d405_wedge_hull8.stl"/>
     <!-- Gripper collision meshes. -->
     <mesh maxhullvert="64" file="wrist_roll_follower_so101_gripper_part0_v1.stl"/>
     <mesh maxhullvert="64" file="moving_jaw_so101_gripper_part0_v1.stl"/>
@@ -82,12 +123,21 @@
     <body name="base" pos="0 0 0" quat="1 0 0 0" childclass="so101">
       <inertial pos="0.0137179 -5.19711e-05 0.0334843" mass="0.147"
         fullinertia="0.000114686 0.000136117 0.000130364 -4.59787e-07 4.97151e-06 9.75275e-08"/>
+      <!-- *_hull meshes: the part cut into convex pieces that cover its whole surface -->
       <!-- Part base_motor_holder_so101_v1 -->
       <geom type="mesh" class="visual" pos="-0.006365 -9.9e-05 -0.0024" quat="1 1 1 1" mesh="base_motor_holder_so101_v1"
         material="base_motor_holder_so101_v1_material"/>
+      <geom type="mesh" class="collision" pos="-0.006365 -9.9e-05 -0.0024" quat="1 1 1 1" mesh="base_motor_holder_so101_v1_hull0"/>
+      <geom type="mesh" class="collision" pos="-0.006365 -9.9e-05 -0.0024" quat="1 1 1 1" mesh="base_motor_holder_so101_v1_hull1"/>
+      <geom type="mesh" class="collision" pos="-0.006365 -9.9e-05 -0.0024" quat="1 1 1 1" mesh="base_motor_holder_so101_v1_hull2"/>
+      <geom type="mesh" class="collision" pos="-0.006365 -9.9e-05 -0.0024" quat="1 1 1 1" mesh="base_motor_holder_so101_v1_hull3"/>
       <!-- Part base_so101_v2 -->
       <geom type="mesh" class="visual" pos="-0.006365 0 -0.0024" quat="1 1 1 1" mesh="base_so101_v2"
         material="base_so101_v2_material"/>
+      <geom type="mesh" class="collision" pos="-0.006365 0 -0.0024" quat="1 1 1 1" mesh="base_so101_v2_hull0"/>
+      <geom type="mesh" class="collision" pos="-0.006365 0 -0.0024" quat="1 1 1 1" mesh="base_so101_v2_hull1"/>
+      <geom type="mesh" class="collision" pos="-0.006365 0 -0.0024" quat="1 1 1 1" mesh="base_so101_v2_hull2"/>
+      <geom type="mesh" class="collision" pos="-0.006365 0 -0.0024" quat="1 1 1 1" mesh="base_so101_v2_hull3"/>
       <!-- Part sts3215_03a_v1 -->
       <geom type="mesh" class="visual" pos="0.0263353 0 0.0437" quat="1 0 0 0" mesh="sts3215_03a_v1"
         material="sts3215_03a_v1_material"/>
@@ -105,14 +155,31 @@
         <!-- Part sts3215_03a_v1_2 -->
         <geom type="mesh" class="visual" pos="-0.030399 0.000422 -0.0417" quat="1 1 1 -1" mesh="sts3215_03a_v1"
           material="sts3215_03a_v1_material"/>
-        <geom type="box" class="collision" pos="-0.030399 0.000422 -0.0387" quat="1 1 1 -1" size="0.023 0.015 0.01"/>
+        <geom type="mesh" class="collision" pos="-0.030399 0.000422 -0.0417" quat="1 1 1 -1" mesh="sts3215_03a_v1"/>
         <!-- Part motor_holder_so101_base_v1 -->
         <geom type="mesh" class="visual" pos="-0.067599 -0.0001778 0.01585" quat="1 1 -1 1"
           mesh="motor_holder_so101_base_v1" material="motor_holder_so101_base_v1_material"/>
-        <geom type="box" class="collision" pos="-0.025 0 0.0" quat="1 1 -1 1" size="0.038 0.025 0.02"/>
+        <geom type="mesh" class="collision" pos="-0.067599 -0.0001778 0.01585" quat="1 1 -1 1" mesh="motor_holder_so101_base_v1_hull0"/>
+        <geom type="mesh" class="collision" pos="-0.067599 -0.0001778 0.01585" quat="1 1 -1 1" mesh="motor_holder_so101_base_v1_hull1"/>
+        <geom type="mesh" class="collision" pos="-0.067599 -0.0001778 0.01585" quat="1 1 -1 1" mesh="motor_holder_so101_base_v1_hull2"/>
+        <geom type="mesh" class="collision" pos="-0.067599 -0.0001778 0.01585" quat="1 1 -1 1" mesh="motor_holder_so101_base_v1_hull3"/>
+        <geom type="mesh" class="collision" pos="-0.067599 -0.0001778 0.01585" quat="1 1 -1 1" mesh="motor_holder_so101_base_v1_hull4"/>
+        <geom type="mesh" class="collision" pos="-0.067599 -0.0001778 0.01585" quat="1 1 -1 1" mesh="motor_holder_so101_base_v1_hull5"/>
+        <geom type="mesh" class="collision" pos="-0.067599 -0.0001778 0.01585" quat="1 1 -1 1" mesh="motor_holder_so101_base_v1_hull6"/>
+        <geom type="mesh" class="collision" pos="-0.067599 -0.0001778 0.01585" quat="1 1 -1 1" mesh="motor_holder_so101_base_v1_hull7"/>
         <!-- Part rotation_pitch_so101_v1 -->
         <geom type="mesh" class="visual" pos="0.012201 2.2e-05 0.0464" quat="1 -1 0 0" mesh="rotation_pitch_so101_v1"
           material="rotation_pitch_so101_v1_material"/>
+        <geom type="mesh" class="collision" pos="0.012201 2.2e-05 0.0464" quat="1 -1 0 0" mesh="rotation_pitch_so101_v1_hull0"/>
+        <geom type="mesh" class="collision" pos="0.012201 2.2e-05 0.0464" quat="1 -1 0 0" mesh="rotation_pitch_so101_v1_hull1"/>
+        <geom type="mesh" class="collision" pos="0.012201 2.2e-05 0.0464" quat="1 -1 0 0" mesh="rotation_pitch_so101_v1_hull2"/>
+        <geom type="mesh" class="collision" pos="0.012201 2.2e-05 0.0464" quat="1 -1 0 0" mesh="rotation_pitch_so101_v1_hull3"/>
+        <geom type="mesh" class="collision" pos="0.012201 2.2e-05 0.0464" quat="1 -1 0 0" mesh="rotation_pitch_so101_v1_hull4"/>
+        <geom type="mesh" class="collision" pos="0.012201 2.2e-05 0.0464" quat="1 -1 0 0" mesh="rotation_pitch_so101_v1_hull5"/>
+        <geom type="mesh" class="collision" pos="0.012201 2.2e-05 0.0464" quat="1 -1 0 0" mesh="rotation_pitch_so101_v1_hull6"/>
+        <geom type="mesh" class="collision" pos="0.012201 2.2e-05 0.0464" quat="1 -1 0 0" mesh="rotation_pitch_so101_v1_hull7"/>
+        <geom type="mesh" class="collision" pos="0.012201 2.2e-05 0.0464" quat="1 -1 0 0" mesh="rotation_pitch_so101_v1_hull8"/>
+        <geom type="mesh" class="collision" pos="0.012201 2.2e-05 0.0464" quat="1 -1 0 0" mesh="rotation_pitch_so101_v1_hull9"/>
         <!-- Link upper_arm -->
         <body name="upper_arm" pos="-0.0303992 -0.0182778 -0.0542" quat="1 -1 -1 -1">
           <!-- Joint from shoulder to upper_arm -->
@@ -122,11 +189,16 @@
           <!-- Part sts3215_03a_v1_3 -->
           <geom type="mesh" class="visual" pos="-0.11257 -0.0155 0.0187" quat="0 -1 1 0" mesh="sts3215_03a_v1"
             material="sts3215_03a_v1_material"/>
-          <geom type="box" class="collision" pos="-0.06 0 0.02" quat="0 -1 1 0" size="0.01 0.07 0.03"/>
+          <geom type="mesh" class="collision" pos="-0.11257 -0.0155 0.0187" quat="0 -1 1 0" mesh="sts3215_03a_v1"/>
           <!-- Part upper_arm_so101_v1 -->
           <geom type="mesh" class="visual" pos="-0.065085 0.012 0.0182" quat="0 1 0 0" mesh="upper_arm_so101_v1"
             material="upper_arm_so101_v1_material"/>
-          <geom type="box" class="collision" pos="-0.12 -0.014 0.0182" quat="0 1 0 0" size="0.01 0.02 0.015"/>
+          <geom type="mesh" class="collision" pos="-0.065085 0.012 0.0182" quat="0 1 0 0" mesh="upper_arm_so101_v1_hull0"/>
+          <geom type="mesh" class="collision" pos="-0.065085 0.012 0.0182" quat="0 1 0 0" mesh="upper_arm_so101_v1_hull1"/>
+          <geom type="mesh" class="collision" pos="-0.065085 0.012 0.0182" quat="0 1 0 0" mesh="upper_arm_so101_v1_hull2"/>
+          <geom type="mesh" class="collision" pos="-0.065085 0.012 0.0182" quat="0 1 0 0" mesh="upper_arm_so101_v1_hull3"/>
+          <geom type="mesh" class="collision" pos="-0.065085 0.012 0.0182" quat="0 1 0 0" mesh="upper_arm_so101_v1_hull4"/>
+          <geom type="mesh" class="collision" pos="-0.065085 0.012 0.0182" quat="0 1 0 0" mesh="upper_arm_so101_v1_hull5"/>
           <!-- Link lower_arm -->
           <body name="lower_arm" pos="-0.11257 -0.028 0" quat="1 0 0 1">
             <!-- Joint from upper_arm to lower_arm -->
@@ -211,9 +283,16 @@
                   <geom name="d405_visual" type="box" class="visual" mass="0.060" size="0.021 0.021 0.0115"
                     pos="0 0 0.0115" rgba="0.18 0.18 0.2 1"/>
                   <geom name="d405_box" class="collision_gripper" type="box" size="0.021 0.021 0.0115" pos="0 0 0.0115"/>
-                  <!-- Bounding box of the wedge -->
-                  <geom name="d405_mount_box" class="collision_gripper" type="box" size="0.021 0.02435 0.01282"
-                    pos="0 -0.00664 0.03005" quat="0.993652 0.112493 0 0"/>
+                  <!-- The printed wedge, cut into convex pieces -->
+                  <geom type="mesh" class="collision_gripper_mesh" pos="0 -0.031565 0.029818" quat="0.553073 -0.44058 0.44058 0.553073" mesh="d405_wedge_hull0"/>
+                  <geom type="mesh" class="collision_gripper_mesh" pos="0 -0.031565 0.029818" quat="0.553073 -0.44058 0.44058 0.553073" mesh="d405_wedge_hull1"/>
+                  <geom type="mesh" class="collision_gripper_mesh" pos="0 -0.031565 0.029818" quat="0.553073 -0.44058 0.44058 0.553073" mesh="d405_wedge_hull2"/>
+                  <geom type="mesh" class="collision_gripper_mesh" pos="0 -0.031565 0.029818" quat="0.553073 -0.44058 0.44058 0.553073" mesh="d405_wedge_hull3"/>
+                  <geom type="mesh" class="collision_gripper_mesh" pos="0 -0.031565 0.029818" quat="0.553073 -0.44058 0.44058 0.553073" mesh="d405_wedge_hull4"/>
+                  <geom type="mesh" class="collision_gripper_mesh" pos="0 -0.031565 0.029818" quat="0.553073 -0.44058 0.44058 0.553073" mesh="d405_wedge_hull5"/>
+                  <geom type="mesh" class="collision_gripper_mesh" pos="0 -0.031565 0.029818" quat="0.553073 -0.44058 0.44058 0.553073" mesh="d405_wedge_hull6"/>
+                  <geom type="mesh" class="collision_gripper_mesh" pos="0 -0.031565 0.029818" quat="0.553073 -0.44058 0.44058 0.553073" mesh="d405_wedge_hull7"/>
+                  <geom type="mesh" class="collision_gripper_mesh" pos="0 -0.031565 0.029818" quat="0.553073 -0.44058 0.44058 0.553073" mesh="d405_wedge_hull8"/>
                   <camera name="wrist_cam" mode="fixed" pos="-0.009 0 0" euler="0 0 0"
                     fovy="58" resolution="1280 720"/>
                 </body>
@@ -251,6 +330,11 @@
       </body>
     </body>
   </worldbody>
+
+  <contact>
+    <!-- They turn on each other. MuJoCo only skips joined parts by itself when neither is fixed to the world. -->
+    <exclude body1="base" body2="shoulder"/>
+  </contact>
 
   <actuator>
     <position class="sts3215" name="shoulder_pan" joint="shoulder_pan" ctrlrange="-1.91986 1.91986"/>
