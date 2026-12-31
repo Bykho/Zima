@@ -499,6 +499,7 @@ SELF_MARGIN = 0.002
 DRIVE_MARGIN = 0.004
 _TRANSIT_ABOVE_M = 0.04
 _DRIVE_STEP_RAD = 0.04
+_WRIST_OUT_RAD = (0.3, 0.6, 0.9, 1.2)
 # Which joints move first when all together is blocked: every split of the arm joints in two, fewest first.
 _JOINTS_FIRST = [c for r in range(1, len(ARM_JOINTS)) for c in combinations(ARM_JOINTS, r)]
 
@@ -604,7 +605,8 @@ def plan_drive(sim, goal: dict, pieces: list[str], z_safe: float, above: list[di
     """Joint waypoints from the current pose to `goal` that touch nothing, or None.
 
     Straight there, else up to z_safe first, else also down through `above`
-    (poses over the goal, highest first), else some joints before the others.
+    (poses over the goal, highest first), else some joints before the others,
+    else with the wrist pointed out while the rest moves.
     None leaves the hit in sim._drive_hit. `rule` as in drive_hit.
     """
     rise = _rise(sim, z_safe)
@@ -612,6 +614,11 @@ def plan_drive(sim, goal: dict, pieces: list[str], z_safe: float, above: list[di
     for k in range(len(above) - 1, -1, -1):
         routes += [[*above[k:], goal], [*rise, *above[k:], goal]]
     routes += [[{j: goal[j] for j in first}, goal] for first in _JOINTS_FIRST]
+    # A folded hand cannot turn beside the upper arm: point it outwards, turn, fold it again.
+    low = sim.joint_limits()["wrist_flex"][0]
+    for out in _WRIST_OUT_RAD:
+        flex = max(low, min(sim.qpos()["wrist_flex"], goal["wrist_flex"]) - out)
+        routes.append([{"wrist_flex": flex}, {**goal, "wrist_flex": flex}, goal])
     blocked = None
     for route in routes:
         hit = drive_hit(sim, route, pieces, rule)
@@ -1151,7 +1158,7 @@ def plan_approach(
         "reachable": reachable,
         "reason": "collision" if reachable else "ik",
         "pre": [float(v) for v in pre],
-        "block": next((hits[k] for k in ("extract", "collision", "drive", "self", "target") if k in hits), None),
+        "block": next((hits[k] for k in ("drive", "extract", "target", "collision", "self") if k in hits), None),
         "statuses": status_count,
         "near": neighbors,
     }
