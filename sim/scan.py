@@ -20,6 +20,7 @@ import mujoco
 import numpy as np
 
 import scene
+from clearance import SELF_MARGIN, self_gap
 from mj import probing
 from rgbd import unproject
 from sensor import D405_FAR, DEFAULT_CAMERA, _mujoco_cv_extrinsics, capture
@@ -196,14 +197,14 @@ def missing_squares(sim, cfg: dict, poses: list[dict[str, float]], camera: str =
 
 
 def _poses_usable(sim, cfg: dict, poses: list[dict[str, float]], camera: str = DEFAULT_CAMERA) -> bool:
-    """Cover is complete and every pose aims the wrist camera at the board."""
+    """Cover is complete, every pose aims the wrist camera at the board, and no pose makes the arm touch itself."""
     if missing_squares(sim, cfg, poses, camera):
         return False
     snap = sim.qpos()
     try:
         for q in poses:
             sim.set_qpos({**snap, **q, "gripper": SCAN_GRIPPER}, hold=False)
-            if not _looks_at_board(sim, cfg, camera):
+            if not _looks_at_board(sim, cfg, camera) or self_gap(sim) < SELF_MARGIN:
                 return False
         return True
     finally:
@@ -401,9 +402,12 @@ def _prune_cover(sim, cfg: dict, poses: list[dict], camera: str) -> list[dict]:
 
 
 def _clear(sim, geoms, lo, hi, surface) -> bool:
+    """The robot is above the pieces and the table, and the arm does not touch itself."""
     c = _geom_corners(sim, geoms)
     over = (c[..., 0] > lo[0]) & (c[..., 0] < hi[0]) & (c[..., 1] > lo[1]) & (c[..., 1] < hi[1])
-    return not (np.any(over & (c[..., 2] < surface + SCAN_CLEAR_M)) or np.any(c[..., 2] < surface + 0.01))
+    if np.any(over & (c[..., 2] < surface + SCAN_CLEAR_M)) or np.any(c[..., 2] < surface + 0.01):
+        return False
+    return self_gap(sim) >= SELF_MARGIN
 
 
 @probing
@@ -633,7 +637,8 @@ def scan_squares(sim, cfg: dict, squares: list[str], prior: Scan, duration: floa
     poses = _poses_for_squares(sim, cfg, squares)
     views = 0
     for q in poses:
-        move_qpos(sim, {**q, "gripper": SCAN_GRIPPER}, duration=duration, physics=physics)
+        if not move_qpos(sim, {**q, "gripper": SCAN_GRIPPER}, duration=duration, physics=physics):
+            raise ScanCoverError("the arm would touch itself on the way to a scan pose")
         pts, lum = _observe(sim, capture(sim), geoms)
         if len(pts):
             cell_i = np.floor((pts[:, 0] - hm.origin[0]) / hm.cell).astype(int)
@@ -670,7 +675,8 @@ def scan_board(sim, cfg: dict, duration: float = 0.6, physics: bool = True) -> S
     fy, w, h, cos_tilt = _view_params(sim, cfg, DEFAULT_CAMERA)
     actual = np.zeros(len(squares), dtype=int)
     for q in poses:
-        move_qpos(sim, {**q, "gripper": SCAN_GRIPPER}, duration=duration, physics=physics)
+        if not move_qpos(sim, {**q, "gripper": SCAN_GRIPPER}, duration=duration, physics=physics):
+            raise ScanCoverError("the arm would touch itself on the way to a scan pose")
         actual += _seen_mask(sim, board_pts, fy, w, h, cos_tilt, DEFAULT_CAMERA).astype(int)
         pts, lum = _observe(sim, capture(sim), geoms)
         scene.integrate_points(hm, pts)

@@ -1,23 +1,18 @@
-"""Approach stage: plan a collision-free vertical approach, look again if the first look gave no shape fit, reach pregrasp, descend to the grasp."""
+"""Approach stage: look again if the first look gave no shape fit, plan one checked joint path to the grasp, follow it."""
 
 from __future__ import annotations
 
 import numpy as np
 
-import carry as plumb
-from clearance import HARD_MARGIN, JAW_BODIES, obstacle_bodies, plan_approach, verify_approach
-from ik import EE_SITE, gripper_tilt_deg, joint_limit_margin, move_ik, move_lin, solve_ik_down
+from clearance import JAW_BODIES, obstacle_bodies, plan_approach
+from ik import EE_SITE, gripper_tilt_deg, joint_limit_margin
 from mj import ARM_JOINTS, JOINT_NAMES, Sim
 import pickup
 from pickup import (
     _drive_arm,
     _grasp_xy_for_roll,
-    _pitch_path,
     _reach_observe,
-    _safe_lin,
     _tid,
-    _transit_z,
-    _vertical_wrist,
     _xyz,
     bystander_contact,
     locate_queen,
@@ -31,9 +26,6 @@ from pickup import (
 from sensor import wrist_sees_point
 from stages import register
 from stages.types import Fail, Move
-
-
-_COLUMN_TILT_DEG = 2.0
 
 
 def _approach_contact(desc: dict) -> bool:
@@ -62,42 +54,8 @@ def _contact_jaws(hits: list[dict]) -> list[str]:
     return names
 
 
-def _descend_column(sim: Sim, grasp, lock: tuple[str, ...]) -> list[dict] | None:
-    """Turn the claw to its grasp angle at this height, then plan straight down.
-
-    The claw only changes angle up here: rotating on the way down sweeps
-    the jaws sideways through the piece. Returns the vertical joint chain
-    (the arm is already over the grasp at the grasp angle), or None with
-    nothing moved.
-    """
-    snap = sim.qpos()
-    with sim.probe():
-        try:
-            if not solve_ik_down(sim, grasp, lock_joints=lock):
-                return None
-            _, R = sim.site_pose(EE_SITE)
-            v_local = np.asarray(R, dtype=float).reshape(3, 3).T @ plumb.UP
-            sim.set_qpos(snap, hold=True)
-            gpos, _ = sim.site_pose(EE_SITE)
-            above = [float(grasp[0]), float(grasp[1]), float(gpos[2])]
-            if not plumb.solve_plumb(sim, above, v_local, _COLUMN_TILT_DEG):
-                return None
-            q_above = {n: float(sim.qpos()[n]) for n in ARM_JOINTS}
-            down = plumb.plan(sim, [(grasp, _COLUMN_TILT_DEG)], v_local, [])
-        finally:
-            sim.set_qpos(snap, hold=True)
-    if down is None:
-        return None
-    _follow_q_path(sim, [q_above], 0.6)
-    return down
-
-
 def _descend_fail_reason(desc: dict) -> str:
-    if not desc.get("ik_solved"):
-        return "IK_NO_SOLUTION"
-    if _approach_contact(desc):
-        return "APPROACH_COLLISION"
-    return "APPROACH_TRACK_FAIL"
+    return "APPROACH_COLLISION" if _approach_contact(desc) else "APPROACH_TRACK_FAIL"
 
 
 def _follow_q_path(sim: Sim, path_q: list[dict], duration: float, guard=None) -> bool:
@@ -124,8 +82,8 @@ def _follow_q_path(sim: Sim, path_q: list[dict], duration: float, guard=None) ->
     return True
 
 
-def _physical_descend_path(sim: Sim, target, path_q: list[dict], duration: float) -> dict:
-    """Replay the planner's verified joint path (pre -> grasp) with the bystander guard."""
+def physical_descend(sim: Sim, target, path_q: list[dict], duration: float = 1.2) -> dict:
+    """Follow the planned joint path (pre -> grasp) with the bystander guard."""
     tid = _tid(sim)
     q0, _ = sim.object_pose(tid)
     target_ee = np.asarray(target, dtype=np.float64)
@@ -164,24 +122,22 @@ def _physical_descend_path(sim: Sim, target, path_q: list[dict], duration: float
     }
 
 
-def _roll_in_place(sim: Sim, roll_goal: float, rad_per_s: float = 2.0) -> None:
-    """Turn wrist_roll to `roll_goal` under physics, the other arm joints held at their current targets.
+DRIVE_RAD_PER_S = 1.5
+DRIVE_ARRIVE_RAD = 0.05
 
-    A 180 deg flip in 0.35 s saturated the shoulder/elbow servos and the arm
-    sagged onto the rank below (jaw swept c2/d2/e2 at ee_z=25 mm), so the turn
-    runs at a bounded wrist speed in short legs and settles before returning.
+
+def _follow_drive(sim: Sim, path: list[dict]) -> bool:
+    """Drive the arm through joint waypoints at a bounded speed. False if it stops short of the last.
+
+    A 180 deg wrist flip in 0.35 s saturated the shoulder and elbow servos and
+    the arm sagged onto the rank below.
     """
-    q0 = {j: float(sim.qpos()[j]) for j in ARM_JOINTS}
-    d = roll_goal - q0["wrist_roll"]
-    if abs(d) < 1e-3:
-        return
-    legs = max(1, int(np.ceil(abs(d) / 0.4)))
-    path = [{**q0, "wrist_roll": q0["wrist_roll"] + d * i / legs} for i in range(1, legs + 1)]
-    _drive_arm(sim, path, float(sim.qpos()["gripper"]), duration=max(0.3, abs(d) / rad_per_s))
-    for _ in range(4):
-        if abs(float(sim.qpos()["wrist_roll"]) - roll_goal) <= 0.05:
-            break
-        sim.step(20)
+    grip = float(sim.qpos()["gripper"])
+    for q in path:
+        far = max(abs(float(q[j]) - float(sim.qpos()[j])) for j in ARM_JOINTS)
+        _drive_arm(sim, [q], grip, duration=max(0.1, far / DRIVE_RAD_PER_S))
+    sim.step(20)
+    return max(abs(float(path[-1][j]) - float(sim.qpos()[j])) for j in ARM_JOINTS) <= DRIVE_ARRIVE_RAD
 
 
 def jaw_contacts(sim: Sim, object_id: str | None = None) -> list[dict]:
@@ -218,209 +174,16 @@ def jaw_snapshot(sim: Sim, object_id: str | None = None) -> dict:
     }
 
 
-def physical_descend(sim: Sim, target, duration: float = 1.2, lock_joints=(), path_q=None) -> dict:
-    """Joint-space interpolation with actuator commands only (no qpos overwrite).
-
-    path_q: planner-verified joint path (pre -> grasp); replayed as-is.
-    """
-    if path_q:
-        return _physical_descend_path(sim, target, list(path_q), duration)
-    quiet = getattr(sim, "quiet", False)
-    tid = _tid(sim)
-    start = sim.qpos()
-    q0, _ = sim.object_pose(tid)
-    target_ee = np.asarray(target, dtype=np.float64)
-    report = {
-        "ok": False,
-        "ik_solved": False,
-        "first_contact_step": None,
-        "first_contact_jaw": None,
-        "peak_force": {n: 0.0 for n in JOINT_NAMES},
-        "samples": [],
-        "ee_requested": _xyz(target_ee),
-    }
-    with sim.probe():
-        solved = solve_ik_down(sim, target, lock_joints=lock_joints)
-        pos, _ = sim.site_pose(EE_SITE)
-        report["joint_limit_margin_rad"] = joint_limit_margin(sim)
-        if not solved:
-            report["ee_actual"] = _xyz(pos)
-            report["ee_err_mm"] = float(np.linalg.norm(pos - target_ee)) * 1000
-            report["ik_residual_mm"] = report["ee_err_mm"]
-        else:
-            goal = sim.qpos()
-            report["ik_solved"] = True
-            report["tilt_deg"] = gripper_tilt_deg(sim)
-            report["ik_residual_mm"] = float(np.linalg.norm(pos - target_ee)) * 1000
-            report["ik_jaw"] = jaw_snapshot(sim, tid)
-        sim.set_qpos(start, hold=True)
-    if not solved:
-        return report
-    n = max(30, int(duration / sim.dt))
-    peak = np.zeros(len(JOINT_NAMES))
-    for i in range(n):
-        u = (i + 1) / n
-        u = u * u * (3 - 2 * u)
-        cmd = {k: start[k] + (goal[k] - start[k]) * u for k in start}
-        sim.set_ctrl(cmd)
-        sim.step()
-        force = sim.actuator_forces()
-        np.maximum(peak, np.abs(force), out=peak)
-        hits = jaw_contacts(sim, tid)
-        if hits and report["first_contact_step"] is None:
-            report["first_contact_step"] = i
-            report["first_contact_jaw"] = _contact_jaws(hits)
-        if i % 40 == 0 or i == n - 1 or hits:
-            pos, _ = sim.site_pose(EE_SITE)
-            qpos, qquat = sim.object_pose(tid)
-            actual = sim.qpos()
-            sample = {
-                "t": round((i + 1) * sim.dt, 3),
-                "ee_target": _xyz(target_ee),
-                "ee_actual": _xyz(pos),
-                "ee_err_mm": round(float(np.linalg.norm(pos - target_ee)) * 1000, 2),
-                "joint_err": {k: round(actual[k] - cmd[k], 4) for k in ARM_JOINTS},
-                "force": {n: round(float(force[j]), 3) for j, n in enumerate(JOINT_NAMES)},
-                "jaw_gap_mm": round(min_jaw_gap(sim, tid) * 1000, 2),
-                "n_jaw_contact": len(hits),
-                "queen_xy_disp_mm": round(float(np.linalg.norm(qpos[:2] - q0[:2])) * 1000, 2),
-                "queen_tilt_deg": round(queen_tilt_deg(qquat), 2),
-            }
-            report["samples"].append(sample)
-            if not quiet:
-                fmax = max(abs(v) for v in sample["force"].values())
-                print(
-                    f"  descend t={sample['t']:.2f}s ee_err={sample['ee_err_mm']:.1f}mm "
-                    f"jaw_gap={sample['jaw_gap_mm']:.2f}mm ncon={sample['n_jaw_contact']} "
-                    f"q_xy={sample['queen_xy_disp_mm']:.2f}mm fmax={fmax:.2f}"
-                )
-    sim.hold(goal)
-    for _ in range(20):
-        sim.step()
-        force = np.abs(sim.actuator_forces())
-        np.maximum(peak, force, out=peak)
-        if jaw_contacts(sim, tid) and report["first_contact_step"] is None:
-            report["first_contact_step"] = n
-            report["first_contact_jaw"] = _contact_jaws(jaw_contacts(sim, tid))
-    pos, _ = sim.site_pose(EE_SITE)
-    qpos, qquat = sim.object_pose(tid)
-    report["ok"] = float(np.linalg.norm(pos - target_ee)) < 0.02
-    report["ee_actual"] = _xyz(pos)
-    report["ee_err_mm"] = float(np.linalg.norm(pos - target_ee)) * 1000
-    report["approach_reached"] = report["ee_err_mm"] < 8.0
-    report["peak_force"] = {n: float(peak[j]) for j, n in enumerate(JOINT_NAMES)}
-    report["queen_xy_mm"] = float(np.linalg.norm(qpos[:2] - q0[:2])) * 1000
-    report["queen_tilt_deg"] = queen_tilt_deg(qquat)
-    report["pre_close_contacts"] = len(jaw_contacts(sim, tid))
-    report["pre_close_gap_mm"] = min_jaw_gap(sim, tid) * 1000
-    report["jaw_before_close"] = jaw_snapshot(sim, tid)
-    report["saturated"] = [n for n, v in report["peak_force"].items() if v >= 2.94 - 1e-6]
-    if not quiet:
-        print(
-            f"  descend done ee_err={report['ee_err_mm']:.1f}mm "
-            f"pre_close_ncon={report['pre_close_contacts']} gap={report['pre_close_gap_mm']:.2f}mm "
-            f"queen_xy={report['queen_xy_mm']:.2f}mm sat={report['saturated']}"
-        )
-    return report
-
-
 def run(m: Move, planner=plan_approach):
-    """Plan the approach, re-look and re-verify if the piece has no shape fit yet, reach pregrasp, descend to the grasp."""
+    """Look again if the piece has no shape fit yet, plan the approach, follow it down to the grasp."""
     sim, cfg, sc, result, tid, surface, source, use_vision, queen_xyz, grasp_z, geom, open_g, plan_xy, grasp_xy, pre, actual = m.sim, m.cfg, m.sc, m.result, m.tid, m.surface, m.source, m.use_vision, m.queen_xyz, m.grasp_z, m.geom, m.open_g, m.plan_xy, m.grasp_xy, m.pre, m.actual
     clutter = [n for n in obstacle_bodies(sim, skip={tid}) if n != "board"]
     result["occupied_neighbors"] = sorted(clutter)
-    grasp_plan = [grasp_xy[0], grasp_xy[1], surface + grasp_z]
-
-    def _grasp_for_roll(roll: float | None) -> list[float]:
-        # The pinch axis rotates with wrist roll, so the fixed-pad shift does too.
-        xy = _grasp_xy_for_roll(sim, plan_xy, surface + grasp_z, geom, roll)
-        return [xy[0], xy[1], surface + grasp_z]
-
-    def _plan(pre_seed, grasp_seed):
-        return planner(
-            sim,
-            pre_seed,
-            grasp_seed,
-            open_g,
-            clutter,
-            source=None if sc.get("_from_nest") else source,
-            cfg=cfg,
-            scenario=sc,
-            grasp_for_roll=_grasp_for_roll,
-            target=tid,
-        )
-
-    approach = _plan(pre, grasp_plan)
-    if approach.get("pre"):
-        pre = list(approach["pre"])
-    if approach.get("grasp"):
-        grasp_plan = list(approach["grasp"])
-        grasp_xy = grasp_plan[:2]
-    _plan_keys = ("ok", "roll", "gripper", "n_wp", "tried", "reachable", "rank", "reason", "pre_offset_xy", "block", "statuses", "degraded", "min_gap_mm")
-    result["approach_plan"] = {k: approach.get(k) for k in _plan_keys}
-    if not approach["ok"]:
-        result["failure_reason"] = (
-            "NO_COLLISION_FREE_APPROACH" if approach.get("reachable") else "IK_NO_SOLUTION"
-        )
-        result["failure_check"] = approach.get("reason") or "plan_approach"
-        result["failure_target"] = _xyz(pre)
-        result["ee_requested"] = result["failure_target"]
-        log_state(sim, "fail_pregrasp", extra={"target": _xyz(pre), "approach": result["approach_plan"], "check": result["failure_check"]})
-        return Fail("approach", result["failure_reason"], "pick")
-    lock: tuple[str, ...] = tuple(approach["lock_joints"])
-    # After close, lock wrist_roll so the pinch does not yaw around the stem.
-    # Leave wrist_flex free: carry IK pulls gripper +X toward world -Z so the
-    # piece stays upright as the shoulder/elbow reach across the board.
-    hold: tuple[str, ...] = tuple(
-        j for j in dict.fromkeys((*lock, "wrist_roll")) if j != "wrist_flex"
-    )
-    pickup_clear = bool(clutter) or approach["n_wp"] > 1
-    # Verified joint path for the descend (pre -> grasp); replayed verbatim.
-    descend_path = approach.get("path_q") if clutter else None
-    # Vertical pinch: pre, descend and grasp are all solved with gripper +X
-    # world-down (solve_ik_down); flex is a free joint the solver uses to keep
-    # the approach vertical while shoulder/elbow move. Roll stays locked when
-    # the planner chose one for neighbor clearance.
-    grasp_lock = tuple(j for j in lock if j != "wrist_flex")
-
-    def _apply_approach(plan: dict) -> bool:
-        """Set the planned roll + aperture, then bring the EE to its pregrasp."""
-        if plan["roll"] is not None:
-            _roll_in_place(sim, float(plan["roll"]))
-            result["approach_roll_err"] = round(abs(float(sim.qpos()["wrist_roll"]) - float(plan["roll"])), 3)
-        g_ap = float(plan["gripper"])
-        result["approach_gripper"] = None if abs(g_ap - open_g) < 0.02 else g_ap
-        if abs(g_ap - float(sim.qpos()["gripper"])) > 0.01:
-            open_gripper(sim, g_ap, steps=40)
-        # A straight line to the pregrasp from the last square (g4) sweeps the
-        # file and knocks whoever is in the way (fallen Nf3, then the e5 pawn
-        # → APPROACH_COLLISION). Hover over the target first so the pregrasp
-        # move is a short local drop.
-        gpos, _ = sim.site_pose(EE_SITE)
-        pre_xyz = np.asarray(plan["pre"], dtype=float)
-        if float(np.hypot(pre_xyz[0] - gpos[0], pre_xyz[1] - gpos[1])) > 0.05:
-            hover_z = max(float(pre_xyz[2]), _transit_z(sim, cfg, skip={tid}))
-            hover = [float(pre_xyz[0]), float(pre_xyz[1]), hover_z]
-            _safe_lin(
-                sim,
-                hover,
-                cfg,
-                ("wrist_flex", "wrist_roll"),
-                obstacles=clutter,
-                skip={tid},
-            )
-        if pickup_clear:
-            return move_lin(sim, plan["pre"], duration=1.0, physics=True, n_wp=6, lock_joints=grasp_lock, down=True)
-        return move_ik(sim, plan["pre"], duration=1.0, physics=True, lock_joints=grasp_lock, down=True)
 
     # Nothing touches the piece after `locate`, and a second look repeats the
     # first shape fit, including its errors, so it adds nothing. Only an
     # estimate without a fit is looked at again.
-    close_range = use_vision and not sc.get("_from_nest")
-    look_again = close_range and not result.get("shape_fitted")
-    if look_again:
-        # Close look and grasp are different poses. See the piece top first,
-        # then move to the grasp.
+    if use_vision and not sc.get("_from_nest") and not result.get("shape_fitted"):
         top = piece_top_xyz(cfg, tid, source, xy=queen_xyz)
         look = _reach_observe(sim, cfg, top, tid)
         if look is None or not wrist_sees_point(sim, top):
@@ -443,54 +206,46 @@ def run(m: Move, planner=plan_approach):
         queen_xyz = refined
         # Looked up on the module: the perception_error suite wraps it to inject error.
         plan_xy = pickup.perceived_xy(sim, queen_xyz)
-        grasp_xy = _grasp_xy_for_roll(sim, plan_xy, surface + grasp_z, geom, approach.get("roll"))
-    # Re-check the chosen approach on the grasp as it stands now; if the jaws
-    # would clip a bystander, re-plan from here before going down. The descent
-    # replays the path found here, which holds the wrist at one pitch, not the
-    # planner's, which swings it on the way down.
-    if close_range and clutter:
-        status = verify_approach(
-            sim, pre, [grasp_xy[0], grasp_xy[1], surface + grasp_z], clutter,
-            float(approach["gripper"]), approach.get("roll"), lock, cfg=cfg, target=tid,
-            margin=HARD_MARGIN if approach.get("degraded") else None,
-        )
-        result["approach_reverify"] = status
-        if status == "ok":
-            descend_path = getattr(sim, "_cand_path", None) or descend_path
-        if status != "ok":
-            again = _plan(pre, [grasp_xy[0], grasp_xy[1], surface + grasp_z])
-            result["approach_replan"] = {k: again.get(k) for k in _plan_keys}
-            if not again["ok"]:
-                result["failure_reason"] = (
-                    "NO_COLLISION_FREE_APPROACH" if again.get("reachable") else "IK_NO_SOLUTION"
-                )
-                result["failure_check"] = again.get("reason") or "plan_approach"
-                result["failure_target"] = _xyz(pre)
-                result["ee_requested"] = result["failure_target"]
-                log_state(sim, "fail_pregrasp", extra={"target": _xyz(pre), "approach": result["approach_replan"], "check": result["failure_check"]})
-                return Fail("approach", result["failure_reason"])
-            approach = again
-            lock = tuple(approach["lock_joints"])
-            hold = tuple(j for j in dict.fromkeys((*lock, "wrist_roll")) if j != "wrist_flex")
-            grasp_lock = tuple(j for j in lock if j != "wrist_flex")
-            pre = list(approach["pre"])
-            grasp_xy = list(approach["grasp"][:2])
-            descend_path = approach.get("path_q")
-            pickup_clear = bool(clutter) or approach["n_wp"] > 1
-            result["approach_plan"] = {k: approach.get(k) for k in _plan_keys}
-    if look_again:
-        # The look can leave the wrist pitched. Restore the vertical pinch
-        # before moving to the grasp.
-        vert = _vertical_wrist(sim, [plan_xy[0], plan_xy[1], surface + grasp_z])
-        if vert is not None and abs(float(vert["wrist_flex"]) - float(sim.qpos()["wrist_flex"])) >= 1e-3:
-            path = _pitch_path(sim, float(vert["wrist_flex"]), 8)
-            _drive_arm(sim, path, float(sim.qpos()["gripper"]), duration=0.5)
 
-    if not _apply_approach(approach):
-        result["failure_reason"] = "IK_NO_SOLUTION"
-        lin = getattr(sim, "_last_lin_fail", None) or getattr(sim, "_last_ik_fail", None) or {}
-        result["failure_check"] = lin.get("check") or "move_ik"
-        result["failure_target"] = _xyz(lin.get("target") or lin.get("ee_requested") or pre)
+    def _grasp_for_roll(roll: float | None) -> list[float]:
+        # The pinch axis rotates with wrist roll, so the fixed-pad shift does too.
+        xy = _grasp_xy_for_roll(sim, plan_xy, surface + grasp_z, geom, roll)
+        return [xy[0], xy[1], surface + grasp_z]
+
+    approach = planner(
+        sim,
+        pre,
+        [grasp_xy[0], grasp_xy[1], surface + grasp_z],
+        open_g,
+        clutter,
+        source=None if sc.get("_from_nest") else source,
+        cfg=cfg,
+        scenario=sc,
+        grasp_for_roll=_grasp_for_roll,
+        target=tid,
+    )
+    pre = list(approach["pre"])
+    _plan_keys = ("ok", "roll", "gripper", "tried", "reachable", "rank", "reason", "pre_offset_xy", "block", "statuses", "degraded", "min_gap_mm")
+    result["approach_plan"] = {k: approach.get(k) for k in _plan_keys}
+    if not approach["ok"]:
+        result["failure_reason"] = (
+            "NO_COLLISION_FREE_APPROACH" if approach.get("reachable") else "IK_NO_SOLUTION"
+        )
+        result["failure_check"] = approach.get("reason") or "plan_approach"
+        result["failure_target"] = _xyz(pre)
+        result["ee_requested"] = result["failure_target"]
+        log_state(sim, "fail_pregrasp", extra={"target": _xyz(pre), "approach": result["approach_plan"], "check": result["failure_check"]})
+        return Fail("approach", result["failure_reason"], "pick")
+    grasp = list(approach["grasp"])
+
+    g_ap = float(approach["gripper"])
+    result["approach_gripper"] = None if abs(g_ap - open_g) < 0.02 else g_ap
+    if abs(g_ap - float(sim.qpos()["gripper"])) > 0.01:
+        open_gripper(sim, g_ap, steps=40)
+    if not _follow_drive(sim, approach["drive_q"]):
+        result["failure_reason"] = "APPROACH_TRACK_FAIL"
+        result["failure_check"] = "drive"
+        result["failure_target"] = _xyz(pre)
         result["ee_requested"] = result["failure_target"]
         log_state(sim, "fail_pregrasp", extra={"target": result["failure_target"], "check": result["failure_check"]})
         return Fail("approach", result["failure_reason"], "pick")
@@ -509,17 +264,12 @@ def run(m: Move, planner=plan_approach):
         float((plan_xy[0] - actual[0]) * 1000.0),
         float((plan_xy[1] - actual[1]) * 1000.0),
     ]
-    grasp = [grasp_xy[0], grasp_xy[1], surface + grasp_z]
     result["ee_requested"] = _xyz(grasp)
-    column = _descend_column(sim, grasp, grasp_lock)
-    result["descend_column"] = column is not None or getattr(sim, "plumb_fail", None)
-    desc = physical_descend(
-        sim, grasp, duration=1.2, lock_joints=grasp_lock, path_q=column or descend_path
-    )
+    desc = physical_descend(sim, grasp, approach["path_q"])
     # Guard tripped: a robot link touched a bystander on the way down.
     if desc.get("aborted"):
         result["descend_aborted"] = desc["aborted"]
-        move_lin(sim, pre, duration=0.6, physics=True, n_wp=4, lock_joints=grasp_lock, down=True)
+        _follow_q_path(sim, approach["path_q"][::-1], 0.6)
         result["failure_reason"] = "APPROACH_COLLISION"
         result["failure_check"] = "descend_guard"
         result["failure_target"] = _xyz(grasp)
@@ -564,7 +314,8 @@ def run(m: Move, planner=plan_approach):
         return Fail("approach", result["failure_reason"], "pick")
     m.plan_xy = plan_xy
     m.grasp = grasp
-    m.hold = hold
+    # The pinch must not yaw around the stem while the piece is held.
+    m.hold = ("wrist_roll",)
     m.clutter = clutter
 
 

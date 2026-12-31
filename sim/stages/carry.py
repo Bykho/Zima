@@ -333,6 +333,9 @@ def _plumb_transport(
 ) -> dict | None:
     """Lift, carry and lower with the held piece kept upright (carry.py).
 
+    Keeps the wrist roll of the grasp if the arm can carry and lower with it,
+    else turns the wrist on the way across to the roll whose path leans the
+    piece least, because a leaning piece slips round the pinch.
     None: no plumb path exists, nothing moved. Otherwise {"place": ee} or
     {"failure_reason": ...} after the arm has moved.
     """
@@ -344,26 +347,45 @@ def _plumb_transport(
     end = plumb.PLUMB_END_M
     low = [float(gpos[0]), float(gpos[1]), float(gpos[2]) + end]
     up = [float(gpos[0]), float(gpos[1]), z_t]
-    place = plumb.ee_for_piece(sim, [dest_xy[0], dest_xy[1], piece_place_z], v_local, p_local)
-    if place is None:
-        result["plumb"] = {"no_pose": getattr(sim, "plumb_fail", None)}
-        return None
-    above = [place[0], place[1], place[2] + end]
-    hover = [place[0], place[1], max(z_t, above[2])]
     loose = plumb.AIRBORNE_TILT_DEG
-    over = plumb.plan(sim, [(low, plumb.LIFT_TILT_DEG), (up, loose), (hover, loose)], v_local, avoid)
-    if over is None:
-        result["plumb"] = {"no_carry": getattr(sim, "plumb_fail", None)}
-        return None
     snap = sim.qpos()
-    with sim.probe():
-        sim.set_qpos(over[-1], hold=True)
-        down = plumb.plan(sim, [(above, loose), (place, plumb.PLACE_TILT_DEG)], v_local, avoid, gap=0.002)
-        sim.set_qpos({n: snap[n] for n in ARM_JOINTS}, hold=True)
-    if down is None:
-        result["plumb"] = {"no_lower": getattr(sim, "plumb_fail", None)}
-        return None
+
+    @probing
+    def _plan(sim, roll: float):
+        """(lean_deg, place, hover, over, down) for one wrist roll at the destination, or why there is none."""
+        try:
+            sim.set_qpos({"wrist_roll": roll}, hold=True)
+            place = plumb.ee_for_piece(sim, [dest_xy[0], dest_xy[1], piece_place_z], v_local, p_local)
+            if place is None:
+                return {"no_pose": sim.plumb_fail}
+            above = [place[0], place[1], place[2] + end]
+            hover = [place[0], place[1], max(z_t, above[2])]
+            sim.set_qpos(snap, hold=True)
+            over = plumb.plan(sim, [(low, plumb.LIFT_TILT_DEG), (up, loose), (hover, loose)], v_local, avoid, roll=roll)
+            if over is None:
+                return {"no_carry": sim.plumb_fail}
+            sim.set_qpos(over[-1], hold=True)
+            down = plumb.plan(sim, [(above, loose), (place, plumb.PLACE_TILT_DEG)], v_local, avoid, gap=0.002)
+            if down is None:
+                return {"no_lower": sim.plumb_fail}
+            return plumb.max_lean_deg(sim, over + down, v_local), place, hover, over, down
+        finally:
+            sim.set_qpos(snap, hold=True)
+
+    rolls = _carry_rolls(sim)
+    found = _plan(sim, rolls[0])
+    roll = rolls[0]
+    if isinstance(found, dict):
+        result["plumb"] = found
+        turned = {r: got for r in rolls[1:] if not isinstance(got := _plan(sim, r), dict)}
+        if not turned:
+            return None
+        roll = min(turned, key=lambda r: (round(turned[r][0]), abs(r - rolls[0])))
+        found = turned[roll]
+    lean, place, hover, over, down = found
     result["plumb"] = "ok"
+    result["carry_lean_deg"] = round(lean, 1)
+    result["carry_turn_deg"] = round(float(np.degrees(roll - snap["wrist_roll"])), 1)
     result["transport_path"] = "plumb"
     result["transit_z"] = z_t
     log_state(sim, "006_lift")
