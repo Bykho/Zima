@@ -1200,14 +1200,13 @@ def _aim_observe(sim: Sim, hover, target) -> bool:
     snap = sim.qpos()
     cur = float(snap["wrist_roll"])
     for roll in sorted(_observe_roll_samples(sim), key=lambda r: abs(r - cur)):
-        q = dict(snap)
-        q["wrist_roll"] = float(roll)
-        sim.set_qpos(q, hold=True)
-        ok = bool(solve_ik(sim, hover, lock_joints=("wrist_roll",)))
-        pos, _ = sim.site_pose(EE_SITE)
-        planned = {n: float(sim.qpos()[n]) for n in (*ARM_JOINTS, "gripper")}
-        sees = bool(ok and float(np.linalg.norm(pos - np.asarray(hover))) <= 0.0075 and wrist_sees_point(sim, target))
-        sim.set_qpos(snap, hold=True)
+        with sim.probe():
+            sim.set_qpos({**snap, "wrist_roll": float(roll)}, hold=True)
+            ok = bool(solve_ik(sim, hover, lock_joints=("wrist_roll",)))
+            pos, _ = sim.site_pose(EE_SITE)
+            planned = {n: float(sim.qpos()[n]) for n in (*ARM_JOINTS, "gripper")}
+            sees = bool(ok and float(np.linalg.norm(pos - np.asarray(hover))) <= 0.0075 and wrist_sees_point(sim, target))
+            sim.set_qpos(snap, hold=True)
         if not sees:
             continue
         move_qpos(sim, planned, duration=0.35, physics=True)
