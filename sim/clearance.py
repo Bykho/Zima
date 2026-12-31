@@ -33,7 +33,9 @@ _JAW_CLEAR_M = 0.002
 # Sideways shifts of the jaws along the piece, to get past a neighbour. The
 # pads are 4 mm to each side, and a round piece slips off at their edge.
 _SIDE_SHIFTS_M = (0.0, 0.0015, -0.0015, 0.003, -0.003)
-_SHIFT_COST_DEG_PER_M = 3000.0  # what a shift costs against turning the piece
+# What a sideways shift, and a gap to a bystander under the wanted margin, cost against turning the piece.
+_SHIFT_COST_DEG_PER_M = 3000.0
+_CLOSE_COST_DEG_PER_M = 10000.0
 # Below this the approach is a physical hit, not a close pass: never chosen.
 HARD_MARGIN = 0.0005
 _HARD_MARGIN = HARD_MARGIN
@@ -946,7 +948,7 @@ def _candidate_clear(
     and on the way down the hand touches neither the target (the jaws close on
     it afterwards) nor the board: "grasp" is the grip after raising it for that.
     `place(z)` gives the grip point at another height. 'collision' still
-    returns its paths, for the near-miss fallback.
+    returns its paths when nothing comes within _HARD_MARGIN.
     """
     margin = approach_margin_m(cfg) if margin is None else float(margin)
     start = {**sim.qpos(), "gripper": float(gripper)}
@@ -1013,10 +1015,11 @@ def plan_approach(
     target: str | None = None,
     margin: float | None = None,
 ) -> dict:
-    """First approach that touches nothing, as the joint path the arm then follows.
+    """The approach that holds the piece best and touches nothing, as the joint path the arm then follows.
 
-    Candidates: wrist roll, sideways shift, aperture. The rolls that turn the
-    piece least when the jaws close go first. With `piece_xy` the hand is
+    Candidates: wrist roll, sideways shift, aperture. The cheapest wins: how
+    far the jaws turn the piece when they close, the shift, and any gap to a
+    bystander under `margin`. With `piece_xy` the hand is
     placed on the `target` there, at the height of `grasp`; otherwise it goes
     to `grasp`. A candidate must also clear the lift, and the drive from the
     current pose to its first pose.
@@ -1052,6 +1055,9 @@ def plan_approach(
     if solve_ik(sim, pre):
         base_roll = float(sim.qpos()["wrist_roll"])
 
+    def cost(turn: float, side: float, short: float = 0.0) -> int:
+        return int((turn + _SHIFT_COST_DEG_PER_M * abs(side) + _CLOSE_COST_DEG_PER_M * max(0.0, short)) // _SQUEEZE_STEP_DEG)
+
     def ranked(rolls) -> list[tuple]:
         """(turn of the piece, roll, side), those that hold it best first and then nearest to the natural roll."""
         restore()
@@ -1061,7 +1067,7 @@ def plan_approach(
             sim.set_qpos({"wrist_roll": float(r)}, hold=True)
             turn = _squeeze_turn_deg(sim, target, float(at[2]))
             out += [(turn, float(r), side) for side in sides]
-        return sorted(out, key=lambda c: ((c[0] + _SHIFT_COST_DEG_PER_M * abs(c[2])) // _SQUEEZE_STEP_DEG, abs(c[1] - base_roll)))
+        return sorted(out, key=lambda c: (cost(c[0], c[2]), abs(c[1] - base_roll)))
 
     if lock_roll:
         grips = [(0.0, base_roll if force_roll is None else force_roll, 0.0)]
@@ -1072,18 +1078,19 @@ def plan_approach(
         rolls += [r for r in np.arange(lo + 0.05, hi - 0.05 + 1e-9, _ROLL_GRID_RAD) if all(abs(r - x) > 0.05 for x in rolls)]
         grips = ranked(rolls)
 
+    wanted = approach_margin_m(cfg) if margin is None else float(margin)
     tried = reachable = 0
     hits: dict[str, dict] = {}
-    near_miss: dict | None = None
+    best: dict | None = None
     status_count: dict[str, int] = {}
     pieces = [*all_neighbors, *([target] if target else [])]
     z_safe = board_top_z(sim, pieces) + _TRANSIT_ABOVE_M
 
-    def found(c: dict, degraded: bool = False) -> dict:
+    def found(c: dict) -> dict:
         restore()
         return {
             "ok": True,
-            **({"degraded": True} if degraded else {}),
+            **({"degraded": True} if c["status"] != "ok" else {}),
             "roll": float(c["roll"]),
             "turn_deg": round(float(c["turn"]), 1),
             "side_mm": round(c["side"] * 1000.0, 1),
@@ -1100,6 +1107,9 @@ def plan_approach(
         }
 
     for turn, roll, side in grips:
+        if best is not None and cost(turn, side) >= best["cost"]:
+            break
+
         def place(z: float) -> np.ndarray | None:
             restore()
             return _place_hand(sim, [at[0], at[1], z], roll, open_g, target, side)
@@ -1120,16 +1130,19 @@ def plan_approach(
                 reachable += 1
             if cand.get("hit"):
                 hits.setdefault(status, cand["hit"])
-            if status == "ok":
-                return found(cand)
-            if status == "collision" and "path_q" in cand and (near_miss is None or cand["gap"] > near_miss["gap"]):
-                near_miss = cand
+            if status == "ok" or (status == "collision" and "path_q" in cand and not lock_roll):
+                cand["cost"] = cost(turn, side, wanted - cand["gap"])
+                if best is None or cand["cost"] < best["cost"]:
+                    best = cand
+                if status == "ok":
+                    break
+            hit = cand.get("hit")
+            if hit and hit["robot"] != "moving_jaw_so101_v1" and hit["clearance_mm"] < _HARD_MARGIN * 1000.0:
+                break  # a narrower opening leaves the rest of the hand where it is
 
     restore()
-    if near_miss is not None and not lock_roll:
-        # Nothing keeps the preferred margin; take the widest near-miss that
-        # is still physically clear. The descend guard covers the residual.
-        return found(near_miss, degraded=True)
+    if best is not None:
+        return found(best)
     return {
         "ok": False,
         "roll": None,

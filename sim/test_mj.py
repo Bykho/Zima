@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "sim"))
 
+import diag
 from ik import pose_reaches, reachable_approaches, solve_ik
 from mj import DEBUG_DIR, JOINT_NAMES, Sim, load_config
 from squares import square_to_world
@@ -151,7 +152,7 @@ def test_wrist_localize():
 
 
 def test_look_fits_piece_shape():
-    """Post-release look on the real wall: an off-centre knight is located at its base, not its centroid."""
+    """Post-release look on the real wall: an off-centre knight is located at its base, whichever way it is turned."""
     import numpy as np
     import pickup
     from robot import open_robot
@@ -164,20 +165,25 @@ def test_look_fits_piece_shape():
         if n != "knight":
             world.place_object(n, HIDE_XYZ)
     c = square_to_world("f3", cfg, z=surface)
-    world.place_object("knight", [c[0] - 0.008, c[1] + 0.006, c[2]])
-    world.step(60)
     sim = open_robot(world, "real")
     sim.quiet = True
     sim.target_id = "knight"
-    pickup.seed_vertical(sim, cfg)
-    look = pickup.verify_piece(sim, cfg, "knight", "f3")
-    truth = world.object_pose("knight")[0]
+    errs = {}
+    for yaw in (0, 40, 140, 230, 320):
+        with world.scene_setup():
+            world.place_object("knight", [c[0] - 0.008, c[1] + 0.006, c[2]], pickup.yaw_quat(yaw))
+        world.step(60)
+        pickup.seed_vertical(sim, cfg)
+        look = pickup.verify_piece(sim, cfg, "knight", "f3")
+        truth = world.object_pose("knight")[0]
+        if not look.get("fitted"):
+            errs[yaw] = float("inf")
+            continue
+        errs[yaw] = float(np.hypot(look["xy"][0] - truth[0], look["xy"][1] - truth[1])) * 1000
     sim.close()
     world.close()
-    if not look.get("seen"):
-        return check("look fits piece shape", False, "not seen")
-    err = float(np.hypot(look["xy"][0] - truth[0], look["xy"][1] - truth[1]))
-    return check("look fits piece shape", bool(look.get("fitted")) and err < 0.0005, f"xy_err={err*1000:.2f}mm fitted={look.get('fitted')}")
+    detail = " ".join(f"{yaw}deg={err:.2f}mm" for yaw, err in errs.items())
+    return check("look fits piece shape", max(errs.values()) < 0.5, f"xy_err {detail}")
 
 
 def test_unstack_policy():
@@ -608,6 +614,40 @@ def test_place_b5_no_collateral():
     )
 
 
+def test_hand_goes_down_beside_piece():
+    """g1f3 from the start position: the open hand comes down beside the knight, with f2 left where it stands."""
+    import numpy as np
+    from episode import play_move
+    from pickup import FULL_BOARD_XML, queen_tilt_deg, seed_vertical
+    from stages.approach import jaw_contacts
+
+    cfg = load_config()
+    sim = Sim(xml_path=FULL_BOARD_XML, cfg=cfg)
+    sim.quiet = True
+    seed_vertical(sim, cfg)
+    sim.step(10)
+    start = {n: sim.object_pose(n)[0].copy() for n in ("knight_g1", "pawn_f2")}
+    at_grip = []
+
+    def moved(body) -> float:
+        return float(np.linalg.norm(sim.object_pose(body)[0] - start[body])) * 1000
+
+    def watch(kind, _sim, name, _data):
+        if kind == "phase" and name == "004_descend" and not at_grip:
+            at_grip.extend([moved("knight_g1"), queen_tilt_deg(sim.object_pose("knight_g1")[1]), len(jaw_contacts(sim, "knight_g1")), moved("pawn_f2")])
+
+    with diag.subscribe(watch):
+        out = play_move(sim, cfg, "g1 f3")
+    sim.close()
+    knight, tilt, touching, pawn = at_grip or [float("inf")] * 4
+    return check(
+        "hand goes down beside the piece",
+        bool(out.get("success")) and knight < 0.1 and tilt < 0.5 and touching == 0 and pawn < 0.1,
+        f"before the close: knight moved {knight:.2f}mm tilt {tilt:.1f}deg contacts {touching}, f2 moved {pawn:.2f}mm; "
+        f"ok={out.get('success')} reason={out.get('failure_reason')}",
+    )
+
+
 def test_nxb5_capture():
     """Opera Nxb5 as one capture: dump b5, land the knight, leave c6/c4/b3."""
     import numpy as np
@@ -824,6 +864,7 @@ def main():
         results.append(test_look_fits_piece_shape())
         results.append(test_nest_stands_fallen())
         results.append(test_place_b5_no_collateral())
+        results.append(test_hand_goes_down_beside_piece())
         results.append(test_nxb5_capture())
         results.append(test_bxb5_capture())
         results.append(test_cxb5_capture())
