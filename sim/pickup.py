@@ -347,7 +347,7 @@ def _safe_lin(
                 return True
             fail = getattr(sim, "_last_ik_fail", None) or {}
             sim._last_lin_fail = {
-                "check": "move_ik",
+                "check": fail.get("check") or "move_ik",
                 "target": fail.get("ee_requested") or dest,
             }
         cur, _ = sim.site_pose(EE_SITE)
@@ -356,7 +356,7 @@ def _safe_lin(
             if not ok:
                 fail = getattr(sim, "_last_ik_fail", None) or {}
                 sim._last_lin_fail = {
-                    "check": "move_ik",
+                    "check": fail.get("check") or "move_ik",
                     "target": fail.get("ee_requested") or dest,
                 }
             return ok

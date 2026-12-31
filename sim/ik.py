@@ -536,7 +536,11 @@ def move_ik(
         else:
             solved = solve_ik(sim, target_pos, **ik_kwargs)
         if not solved:
-            _store_ik_fail(sim, target_pos)
+            _store_ik_fail(
+                sim,
+                target_pos,
+                extra={"check": "solve_ik_down" if down else "solve_ik"},
+            )
         goal = sim.qpos()
         sim.set_qpos(start, hold=True)
     if not solved:
@@ -552,15 +556,17 @@ def move_ik(
             if hit:
                 sim._last_abort = hit
                 sim.hold(sim.qpos())
+                _store_ik_fail(sim, target_pos, extra={"check": "guard"})
                 return False
     sim.hold(goal)
     extra = (4 if fast_enabled() else 20) if settle is None else max(0, int(settle))
     if extra:
         sim.step(extra)
     pos, _ = sim.site_pose(EE_SITE)
+    # Solve already succeeded. 20 mm off is a servo tracking miss, not IK.
     ok = float(np.linalg.norm(np.asarray(target_pos) - pos)) < 0.02
     if not ok:
-        _store_ik_fail(sim, target_pos)
+        _store_ik_fail(sim, target_pos, extra={"check": "ee_track"})
     return ok
 
 

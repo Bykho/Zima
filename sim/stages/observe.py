@@ -20,7 +20,7 @@ from squares import nest_xyz, square_to_world
 from stages import register
 from stages.types import Fail, Move
 
-_IK_LOOK_CHECKS = {"pose_reaches", "solve_ik", "move_ik"}
+_IK_LOOK_CHECKS = {"pose_reaches", "solve_ik"}
 
 
 def _record_look_fail(sim, result: dict, fallback) -> None:
