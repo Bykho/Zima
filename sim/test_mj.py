@@ -321,6 +321,52 @@ def test_reachable_approach_near_base():
     )
 
 
+def test_open_jaw_on_board_is_no_grip():
+    """An open jaw pushed into the board loads the servo like a grip; only a commanded close counts."""
+    import numpy as np
+    from ik import move_ik
+    from pickup import FULL_BOARD_XML, close_gripper, seed_vertical
+    from robot import GRIP_LOAD_HELD, jaw_squeezing
+
+    cfg = load_config()
+    x, y, z = square_to_world("d4", cfg, z=0.02)
+
+    def hand_at_d4(lean_deg: float, heights) -> Sim:
+        sim = Sim(xml_path=FULL_BOARD_XML, cfg=cfg)
+        seed_vertical(sim, cfg)
+        sim.place_object("pawn_d2", square_to_world("d4" if lean_deg == 0 else "d2", cfg, z=0.02))
+        close_gripper(sim, 0.60, steps=40)
+        sim.set_ctrl({**sim.qpos(), "wrist_roll": 2.7})
+        sim.step(200)
+        lean = np.radians(lean_deg)
+        down = [float(np.sin(lean)), 0.0, float(-np.cos(lean))]
+        for h in heights:
+            move_ik(sim, [x, y, z + h], duration=0.5, down=True, x_axis=down, lock_joints=("wrist_roll",))
+        sim.step(40)
+        return sim
+
+    def load(sim) -> float:
+        return float(sim.actuator_forces()[sim._act["gripper"]])
+
+    # Leaning puts the moving jaw lowest, so the board pushes it open.
+    sim = hand_at_d4(15.0, (0.05, 0.02, 0.0, -0.02))
+    pressed, open_counts = load(sim), jaw_squeezing(sim)
+    close_gripper(sim, -0.08, steps=220)
+    empty, empty_counts = load(sim), jaw_squeezing(sim)
+    sim.close()
+
+    sim = hand_at_d4(0.0, (0.05, 0.01))
+    close_gripper(sim, -0.08, steps=220)
+    held, held_counts = load(sim), jaw_squeezing(sim)
+    sim.close()
+    return check(
+        "open jaw on the board is not a grip",
+        pressed < -GRIP_LOAD_HELD and not open_counts and not empty_counts and held_counts,
+        f"open load={pressed:.2f} grip={open_counts}, closed empty load={empty:.2f} grip={empty_counts}, "
+        f"pawn load={held:.2f} grip={held_counts}",
+    )
+
+
 def test_column_descend_tracks_xy():
     """The live descend: `_descend_column` plans a plumb chain straight down; following it holds XY."""
     import numpy as np
@@ -652,6 +698,7 @@ def main():
         test_home_clears_pieces(),
         test_cart_speed_near_far(),
         test_reachable_approach_near_base(),
+        test_open_jaw_on_board_is_no_grip(),
         test_column_descend_tracks_xy(),
         test_world_is_physics_only(),
     ]

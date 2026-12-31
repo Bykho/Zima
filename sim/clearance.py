@@ -13,6 +13,7 @@ import numpy as np
 from ik import solve_ik, solve_ik_down, solve_ik_upright
 from mj import probing
 from occupancy import neighbor_occupancy
+from robot import MIN_OPEN_RAD
 from squares import parse_square
 
 JAW_BODIES = ("gripper", "moving_jaw_so101_v1")
@@ -43,7 +44,6 @@ HARD_MARGIN = 0.0005
 _HARD_MARGIN = HARD_MARGIN
 # Floor for the extract (lift) margin; the approach margin applies if larger.
 _EXTRACT_MARGIN = 0.002
-_MIN_APPROACH_G = 0.12
 # Aperture ladder tried per roll, widest first. Open jaws span ~63 mm at 0.6
 # while squares are 37.5 mm, so the moving jaw reaches into the neighbor
 # along the pinch axis unless the roll points it at an empty square or the
@@ -905,7 +905,7 @@ def plan_approach(
     if neighbors:
         for g in _APERTURE_LADDER:
             g = float(min(g, open_g))
-            if g >= _MIN_APPROACH_G and all(abs(g - x) > 0.05 for x in grippers):
+            if g >= MIN_OPEN_RAD and all(abs(g - x) > 0.05 for x in grippers):
                 grippers.append(g)
     xy_list = approach_xy_offsets(source, occ, cfg) if neighbors else [(0.0, 0.0)]
 
