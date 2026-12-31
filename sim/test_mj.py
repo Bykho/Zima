@@ -488,6 +488,21 @@ def test_blocked_scan_drive_goes_round():
     )
 
 
+def test_leaning_grip_clears_board():
+    """The hand leans 28 deg at h2, so at this roll one jaw corner hangs lower than the grip point."""
+    from clearance import JAW_BODIES, closest_pair, plan_approach
+
+    sim = _raised_arm(0.08, 0.045)
+    xy = square_to_world("h2", load_config())
+    plan = plan_approach(sim, [xy[0], xy[1], 0.12], [xy[0], xy[1], 0.03], 0.2, [], force_roll=-0.59, lock_roll=True)
+    gap = None
+    if plan["ok"]:
+        sim.set_qpos(plan["path_q"][-1])
+        gap = closest_pair(sim, JAW_BODIES, ["board"])["clearance_mm"]
+    sim.close()
+    return check("leaning grip clears the board", gap is not None and gap >= 1.5, f"jaws {gap} mm above the board")
+
+
 def test_arm_off_path_stops():
     """A drive into the board stops and says why, instead of pressing on."""
     from clearance import ArmOffPathError
@@ -805,6 +820,7 @@ def main():
         test_planned_descend_tracks_xy(),
         test_fast_carry_stays_on_path(),
         test_blocked_scan_drive_goes_round(),
+        test_leaning_grip_clears_board(),
         test_arm_off_path_stops(),
         test_world_is_physics_only(),
     ]

@@ -352,8 +352,9 @@ def _plumb_transport(
 
     Keeps the wrist roll of the grasp if the arm can carry and lower with it,
     else turns the wrist on the way across to the roll whose path leans the
-    piece least, because a leaning piece slips round the pinch. The rolls that
-    let the jaws open the most beside the neighbours go first.
+    piece least, because a leaning piece slips round the pinch. It also turns
+    if the jaws could not open fully beside the neighbours, to a roll where they
+    can open the most.
     None: no plumb path exists, nothing moved. Otherwise {"place": ee, "release":
     opening} or {"failure_reason": ...} after the arm has moved.
     """
@@ -395,11 +396,16 @@ def _plumb_transport(
     found = _plan(sim, rolls[0])
     roll = rolls[0]
     if isinstance(found, dict) or found[0] < release_open:
-        ways = {r: got for r in rolls[1:] if not isinstance(got := _plan(sim, r), dict)}
-        if isinstance(found, dict):
+        kept = not isinstance(found, dict)
+        ways = {roll: found} if kept else {}
+        if not kept:
             result["plumb"] = found
-        else:
-            ways[roll] = found
+        for r in rolls[1:]:
+            got = _plan(sim, r)
+            if not isinstance(got, dict):
+                ways[r] = got
+                if kept and got[0] >= release_open:
+                    break  # turned only to open wider: the nearest roll that can is enough
         if not ways:
             return None
         roll = min(ways, key=lambda r: (-ways[r][0], round(ways[r][1]), abs(r - rolls[0])))
