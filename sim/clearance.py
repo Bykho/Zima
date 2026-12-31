@@ -527,17 +527,17 @@ def drive_hit(sim, path: list[dict], pieces: list[str] = ()) -> dict | None:
         b = {**a, **q}
         n = max(1, int(np.ceil(max(abs(b[j] - a[j]) for j in b) / _DRIVE_STEP_RAD)))
         for k in range(1, n + 1):
-            sim.set_qpos({j: a[j] + (b[j] - a[j]) * k / n for j in b}, hold=True)
+            sim.set_qpos({j: a[j] + (b[j] - a[j]) * k / n for j in b}, hold=False)
             hit = None
             if self_gap(sim) < arm_floor:
                 hit = _self_pair(sim)
             elif pieces and neighbor_approach_gap(sim, pieces) < piece_floor:
                 hit = closest_pair(sim, APPROACH_BODIES, pieces)
             if hit:
-                sim.set_qpos(start, hold=True)
+                sim.set_qpos(start, hold=False)
                 return hit
         a = b
-    sim.set_qpos(start, hold=True)
+    sim.set_qpos(start, hold=False)
     return None
 
 
