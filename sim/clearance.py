@@ -1026,10 +1026,10 @@ def plan_approach(
 
     Candidates: wrist roll, sideways shift, aperture. The cheapest wins: how
     far the jaws turn the piece when they close, the shift, and any gap to a
-    bystander under `margin`. With `piece_xy` the hand is
-    placed on the `target` there, at the height of `grasp`; otherwise it goes
-    to `grasp`. A candidate must also clear the lift, and the drive from the
-    current pose to its first pose.
+    bystander under `margin`. With `piece_xy` the hand is placed on the
+    `target` there, at the height of `grasp`; otherwise it goes to `grasp`. A
+    candidate must also clear the lift, and the drive from the current pose to
+    its first pose.
     """
     start = sim.qpos()
     grasp = np.asarray(grasp, dtype=float)
