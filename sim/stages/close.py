@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from ik import EE_SITE
 from pickup import (
     close_gripper,
     grasp_acquired,
@@ -53,6 +54,9 @@ def close(m: Move):
     result["grasp_acquired"] = grasp_acquired(sim, tid)
     if not result["grasp_acquired"]:
         result["failure_reason"] = "GRASP_MISS"
+        result["failure_check"] = "grasp_acquired"
+        gpos, _ = sim.site_pose(EE_SITE)
+        result["failure_target"] = [round(float(gpos[0]), 4), round(float(gpos[1]), 4), round(float(gpos[2]), 4)]
         return Fail("close", result["failure_reason"], "pick")
 
 

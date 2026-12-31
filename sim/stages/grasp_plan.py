@@ -57,7 +57,9 @@ def plan(m: Move):
     if pre is None:
         result["failure_reason"] = "IK_NO_SOLUTION"
         result["ee_requested"] = _xyz([grasp_xy[0], grasp_xy[1], surface + pre_z])
-        log_state(sim, "fail_pregrasp", extra={"target": result["ee_requested"]})
+        result["failure_check"] = "find_pregrasp_pose"
+        result["failure_target"] = result["ee_requested"]
+        log_state(sim, "fail_pregrasp", extra={"target": result["ee_requested"], "check": "find_pregrasp_pose"})
         return Fail("grasp_plan", result["failure_reason"], "pick")
     m.plan_xy = plan_xy
     m.grasp_xy = grasp_xy

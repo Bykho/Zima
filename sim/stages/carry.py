@@ -499,6 +499,9 @@ def carry(m: Move, use_plumb: bool = True, legacy_fallback: bool = True):
         plumbed = _plumb_transport(sim, tid, result, dest_xy, surface + place_hover, lift_z, obstacles)
         if plumbed is None and not legacy_fallback:
             result["failure_reason"] = "IK_NO_SOLUTION"
+            result["failure_check"] = "plumb"
+            gpos, _ = sim.site_pose(EE_SITE)
+            result["failure_target"] = _xyz(gpos)
             log_state(sim, "fail_lift", extra={"path": "plumb"})
             return Fail("carry", result["failure_reason"])
     if plumbed is not None and plumbed.get("failure_reason"):
@@ -551,6 +554,8 @@ def carry(m: Move, use_plumb: bool = True, legacy_fallback: bool = True):
             lift_ok = _lift(tuple(hold))
         if not lift_ok:
             result["failure_reason"] = "IK_FAILURE"
+            result["failure_check"] = "_lift"
+            result["failure_target"] = _xyz(lift)
             log_state(sim, "fail_lift", extra={"target": lift})
             return Fail("carry", result["failure_reason"])
         for _ in range(40):
@@ -615,6 +620,8 @@ def carry(m: Move, use_plumb: bool = True, legacy_fallback: bool = True):
                 raised = _carry_lin(sim, high, 0.8, 4, hold, extract)
             if not raised:
                 result["failure_reason"] = "IK_FAILURE"
+                result["failure_check"] = "_carry_lin"
+                result["failure_target"] = _xyz(high)
                 log_state(sim, "fail_transport_raise", extra={"target": _xyz(high)})
                 return Fail("carry", result["failure_reason"])
             gpos, _ = sim.site_pose(EE_SITE)
@@ -629,6 +636,8 @@ def carry(m: Move, use_plumb: bool = True, legacy_fallback: bool = True):
         result["transport_detour"] = how
         if not ok:
             result["failure_reason"] = "IK_FAILURE"
+            result["failure_check"] = "_transport_to"
+            result["failure_target"] = _xyz(carry)
             log_state(sim, "fail_transport", extra={"target": _xyz(carry), "detour": how})
             return Fail("carry", result["failure_reason"])
         for _ in range(30):
@@ -724,6 +733,8 @@ def carry(m: Move, use_plumb: bool = True, legacy_fallback: bool = True):
             if not lower_ok:
                 result["failure_reason"] = "IK_FAILURE"
                 result["ik_fail_phase"] = "008_lower"
+                result["failure_check"] = "_carry_lin"
+                result["failure_target"] = _xyz(place)
                 log_state(sim, "fail_lower", extra={"target": _xyz(place)})
                 return Fail("carry", result["failure_reason"])
         q_lo, _ = sim.object_pose(tid)

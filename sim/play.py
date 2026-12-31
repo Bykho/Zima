@@ -43,8 +43,11 @@ def _summarize(result: dict) -> str:
         detour = result.get("transport_detour")
         tail = f"  {detour}" if detour and detour not in ("straight", "lock", None) else ""
         return f"OK  {piece} {src}->{dst}{tail}"
-    stage = result.get("failure_stage") or "?"
+    stage = result.get("failure_stage") or result.get("fail_stage") or "?"
     reason = result.get("failure_reason") or result.get("error") or "?"
+    check = result.get("failure_check")
+    if check:
+        return f"FAIL  {piece or '-'} {src}->{dst}  {stage}  {reason}  check={check}"
     return f"FAIL  {piece or '-'} {src}->{dst}  {stage}  {reason}"
 
 
@@ -69,6 +72,9 @@ def _fail_detail(result: dict) -> str | None:
     if reason in ("BAD_MOVE", "EMPTY_SRC"):
         return None
     lines: list[str] = []
+    check, target = result.get("failure_check"), result.get("failure_target")
+    if check or target:
+        lines.append(f"  check  {check or '-'}  target={_fmt_xyz(target)}")
     req, act = result.get("ee_requested"), result.get("ee_actual")
     if req or act:
         line = f"  ee  requested={_fmt_xyz(req)}  actual={_fmt_xyz(act)}"

@@ -346,6 +346,7 @@ def reachable_approaches(
     reset=None,
     accept=None,
     upright: bool = False,
+    report: dict | None = None,
     **ik_kwargs,
 ) -> list[list[float]]:
     """Candidates that IK, and from which `goal` still IKs, in caller order.
@@ -356,13 +357,18 @@ def reachable_approaches(
     """
     with sim.probe():
         return _reachable_approaches(
-            sim, candidates, goal, lock_joints, max_err, reset, accept, upright, ik_kwargs
+            sim, candidates, goal, lock_joints, max_err, reset, accept, upright, ik_kwargs, report
         )
 
 
-def _reachable_approaches(sim, candidates, goal, lock_joints, max_err, reset, accept, upright, ik_kwargs):
+def _reachable_approaches(sim, candidates, goal, lock_joints, max_err, reset, accept, upright, ik_kwargs, report=None):
     snap = sim.qpos()
     hits: list[list[float]] = []
+    if report is not None:
+        report.setdefault("ik_reject", 0)
+        report.setdefault("goal_reject", 0)
+        report.setdefault("accept_reject", 0)
+        report.setdefault("ik_hits", 0)
     try:
         for raw in candidates:
             cand = [float(raw[0]), float(raw[1]), float(raw[2])]
@@ -374,13 +380,29 @@ def _reachable_approaches(sim, candidates, goal, lock_joints, max_err, reset, ac
                 sim, cand, lock_joints=lock_joints, max_err=max_err,
                 restore=False, upright=upright, **ik_kwargs,
             ):
+                if report is not None:
+                    report["ik_reject"] += 1
+                    report["last_ik_target"] = cand
+                    report["last_check"] = "pose_reaches"
+                    report["last_target"] = cand
                 continue
+            if report is not None:
+                report["ik_hits"] += 1
             if goal is not None and not pose_reaches(
                 sim, goal, lock_joints=lock_joints, max_err=max_err,
                 restore=False, upright=upright, **ik_kwargs,
             ):
+                if report is not None:
+                    report["goal_reject"] += 1
+                    report["last_check"] = "pose_reaches"
+                    report["last_target"] = [float(goal[0]), float(goal[1]), float(goal[2])]
                 continue
             if accept is not None and not accept(cand):
+                if report is not None:
+                    report["accept_reject"] += 1
+                    report["last_accept_target"] = cand
+                    report["last_check"] = "wrist_sees_point"
+                    report["last_target"] = cand
                 continue
             hits.append(cand)
         return hits
@@ -514,7 +536,11 @@ def move_ik(
         else:
             solved = solve_ik(sim, target_pos, **ik_kwargs)
         if not solved:
-            _store_ik_fail(sim, target_pos)
+            _store_ik_fail(
+                sim,
+                target_pos,
+                extra={"check": "solve_ik_down" if down else "solve_ik"},
+            )
         goal = sim.qpos()
         sim.set_qpos(start, hold=True)
     if not solved:
@@ -530,15 +556,17 @@ def move_ik(
             if hit:
                 sim._last_abort = hit
                 sim.hold(sim.qpos())
+                _store_ik_fail(sim, target_pos, extra={"check": "guard"})
                 return False
     sim.hold(goal)
     extra = (4 if fast_enabled() else 20) if settle is None else max(0, int(settle))
     if extra:
         sim.step(extra)
     pos, _ = sim.site_pose(EE_SITE)
+    # Solve already succeeded. 20 mm off is a servo tracking miss, not IK.
     ok = float(np.linalg.norm(np.asarray(target_pos) - pos)) < 0.02
     if not ok:
-        _store_ik_fail(sim, target_pos)
+        _store_ik_fail(sim, target_pos, extra={"check": "ee_track"})
     return ok
 
 

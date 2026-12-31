@@ -357,7 +357,10 @@ def run(m: Move, planner=plan_approach):
         result["failure_reason"] = (
             "NO_COLLISION_FREE_APPROACH" if approach.get("reachable") else "IK_NO_SOLUTION"
         )
-        log_state(sim, "fail_pregrasp", extra={"target": _xyz(pre), "approach": result["approach_plan"]})
+        result["failure_check"] = approach.get("reason") or "plan_approach"
+        result["failure_target"] = _xyz(pre)
+        result["ee_requested"] = result["failure_target"]
+        log_state(sim, "fail_pregrasp", extra={"target": _xyz(pre), "approach": result["approach_plan"], "check": result["failure_check"]})
         return Fail("approach", result["failure_reason"], "pick")
     lock: tuple[str, ...] = tuple(approach["lock_joints"])
     # After close, lock wrist_roll so the pinch does not yaw around the stem.
@@ -407,13 +410,19 @@ def run(m: Move, planner=plan_approach):
 
     if not _apply_approach(approach):
         result["failure_reason"] = "IK_NO_SOLUTION"
-        log_state(sim, "fail_pregrasp", extra={"target": _xyz(pre)})
+        lin = getattr(sim, "_last_lin_fail", None) or getattr(sim, "_last_ik_fail", None) or {}
+        result["failure_check"] = lin.get("check") or "move_ik"
+        result["failure_target"] = _xyz(lin.get("target") or lin.get("ee_requested") or pre)
+        result["ee_requested"] = result["failure_target"]
+        log_state(sim, "fail_pregrasp", extra={"target": result["failure_target"], "check": result["failure_check"]})
         return Fail("approach", result["failure_reason"], "pick")
     result["pregrasp_reached"] = True
     log_state(sim, "003_pregrasp", extra={"target": _xyz(pre), "approach_gripper": result.get("approach_gripper"), "approach_roll": approach.get("roll")})
 
     if not queen_upright(sim.object_pose(tid)[1]):
         result["failure_reason"] = "APPROACH_COLLISION"
+        result["failure_check"] = "queen_upright"
+        result["failure_target"] = _xyz(pre)
         log_state(sim, "fail_pregrasp_knock")
         return Fail("approach", result["failure_reason"], "pick")
 
@@ -443,7 +452,10 @@ def run(m: Move, planner=plan_approach):
                         result["failure_reason"] = (
                             "NO_COLLISION_FREE_APPROACH" if again.get("reachable") else "IK_NO_SOLUTION"
                         )
-                        log_state(sim, "fail_pregrasp", extra={"target": _xyz(pre), "approach": result["approach_replan"]})
+                        result["failure_check"] = again.get("reason") or "plan_approach"
+                        result["failure_target"] = _xyz(pre)
+                        result["ee_requested"] = result["failure_target"]
+                        log_state(sim, "fail_pregrasp", extra={"target": _xyz(pre), "approach": result["approach_replan"], "check": result["failure_check"]})
                         return Fail("approach", result["failure_reason"])
                     approach = again
                     lock = tuple(approach["lock_joints"])
@@ -455,7 +467,11 @@ def run(m: Move, planner=plan_approach):
                     result["approach_plan"] = {k: approach.get(k) for k in _plan_keys}
                     if not _apply_approach(approach):
                         result["failure_reason"] = "IK_NO_SOLUTION"
-                        log_state(sim, "fail_pregrasp", extra={"target": _xyz(pre)})
+                        lin = getattr(sim, "_last_lin_fail", None) or getattr(sim, "_last_ik_fail", None) or {}
+                        result["failure_check"] = lin.get("check") or "move_ik"
+                        result["failure_target"] = _xyz(lin.get("target") or lin.get("ee_requested") or pre)
+                        result["ee_requested"] = result["failure_target"]
+                        log_state(sim, "fail_pregrasp", extra={"target": result["failure_target"], "check": result["failure_check"]})
                         return Fail("approach", result["failure_reason"])
                     log_state(sim, "003_pregrasp", extra={"target": _xyz(pre), "replanned": True})
 
@@ -476,6 +492,8 @@ def run(m: Move, planner=plan_approach):
         result["descend_aborted"] = desc["aborted"]
         move_lin(sim, pre, duration=0.6, physics=True, n_wp=4, lock_joints=grasp_lock, down=True)
         result["failure_reason"] = "APPROACH_COLLISION"
+        result["failure_check"] = "descend_guard"
+        result["failure_target"] = _xyz(grasp)
         log_state(sim, "fail_descend", extra={"target": _xyz(grasp), "aborted": desc["aborted"]})
         return Fail("approach", result["failure_reason"])
     result["descend"] = {k: v for k, v in desc.items() if k not in ("samples", "ik_jaw", "jaw_before_close")}
@@ -492,6 +510,8 @@ def run(m: Move, planner=plan_approach):
     result["jaw_before_close"] = desc.get("jaw_before_close")
     if not desc.get("ik_solved") or not desc["ok"]:
         result["failure_reason"] = _descend_fail_reason(desc)
+        result["failure_check"] = "physical_descend"
+        result["failure_target"] = _xyz(grasp)
         log_state(sim, "fail_descend", extra={"target": _xyz(grasp), "ee_err_mm": desc.get("ee_err_mm")})
         return Fail("approach", result["failure_reason"])
     log_state(
@@ -509,6 +529,8 @@ def run(m: Move, planner=plan_approach):
 
     if not queen_upright(sim.object_pose(tid)[1]):
         result["failure_reason"] = "APPROACH_COLLISION"
+        result["failure_check"] = "queen_upright"
+        result["failure_target"] = _xyz(grasp)
         log_state(sim, "fail_descend_knock")
         return Fail("approach", result["failure_reason"], "pick")
     m.plan_xy = plan_xy
