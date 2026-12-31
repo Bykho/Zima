@@ -1354,13 +1354,11 @@ def _frame_sees_point(obs, xyz) -> bool:
 
 
 def locate_queen(sim: Sim, cfg: dict, result: dict, square: str) -> np.ndarray | None:
-    """RGB-D estimate from the wrist sensor. Ground truth is logged for evaluation only."""
+    """RGB-D estimate from the wrist sensor."""
     tid = _tid(sim)
     obs = capture_wrist(sim)
     est = estimate_target_pose(obs, cfg, square)
-    gt, _ = world_of(sim).object_pose(tid)
     if est is None:
-        result["estimated_position_error_mm"] = None
         return None
     if hasattr(sim, "believe"):
         surface = float(cfg.get("sim", {}).get("board", {}).get("surface_z", 0.02))
@@ -1381,13 +1379,9 @@ def locate_queen(sim: Sim, cfg: dict, result: dict, square: str) -> np.ndarray |
             upright = seen is None or hidden or seen["top_h"] > VERIFY_UPRIGHT_FRAC * height
             quat = (1.0, 0.0, 0.0, 0.0) if upright else (0.7071068, 0.7071068, 0.0, 0.0)
         sim.believe(tid, [float(est[0]), float(est[1]), surface], quat)
-    err = float(np.linalg.norm(est[:2] - gt[:2]))
-    result["estimated_position_error_mm"] = err * 1000.0
     result["queen_estimated_xyz"] = est[:3].tolist()
     if not getattr(sim, "quiet", False):
         print(f"  estimated_xyz: {np.round(est[:3], 4).tolist()}")
-        print(f"  gt_xyz:        {np.round(gt, 4).tolist()}")
-        print(f"  position_error_mm: {err * 1000:.1f}")
     return est[:3]
 
 
