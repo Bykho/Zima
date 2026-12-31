@@ -411,27 +411,9 @@ def run(m: Move, planner=plan_approach):
             return move_lin(sim, plan["pre"], duration=1.0, physics=True, n_wp=6, lock_joints=grasp_lock, down=True)
         return move_ik(sim, plan["pre"], duration=1.0, physics=True, lock_joints=grasp_lock, down=True)
 
-    if not _apply_approach(approach):
-        result["failure_reason"] = "IK_NO_SOLUTION"
-        lin = getattr(sim, "_last_lin_fail", None) or getattr(sim, "_last_ik_fail", None) or {}
-        result["failure_check"] = lin.get("check") or "move_ik"
-        result["failure_target"] = _xyz(lin.get("target") or lin.get("ee_requested") or pre)
-        result["ee_requested"] = result["failure_target"]
-        log_state(sim, "fail_pregrasp", extra={"target": result["failure_target"], "check": result["failure_check"]})
-        return Fail("approach", result["failure_reason"], "pick")
-    result["pregrasp_reached"] = True
-    log_state(sim, "003_pregrasp", extra={"target": _xyz(pre), "approach_gripper": result.get("approach_gripper"), "approach_roll": approach.get("roll")})
-
-    if not queen_upright(sim.object_pose(tid)[1]):
-        result["failure_reason"] = "APPROACH_COLLISION"
-        result["failure_check"] = "queen_upright"
-        result["failure_target"] = _xyz(pre)
-        log_state(sim, "fail_pregrasp_knock")
-        return Fail("approach", result["failure_reason"], "pick")
-
     if use_vision and not sc.get("_from_nest"):
-        # Close look and grasp are different poses. See the piece top, then
-        # return to the pregrasp before descending.
+        # Close look and grasp are different poses. See the piece top first,
+        # then move to the grasp.
         top = piece_top_xyz(cfg, tid, source, xy=queen_xyz)
         look = _reach_observe(sim, cfg, top, tid)
         if look is None or not wrist_sees_point(sim, top):
@@ -451,60 +433,61 @@ def run(m: Move, planner=plan_approach):
             result["ee_requested"] = result["failure_target"]
             log_state(sim, "fail_relook", extra={"target": _xyz(top), "check": "wrist_sees_point"})
             return Fail("approach", result["failure_reason"], "pick")
-        if not _apply_approach(approach):
-            result["failure_reason"] = "IK_NO_SOLUTION"
-            lin = getattr(sim, "_last_lin_fail", None) or getattr(sim, "_last_ik_fail", None) or {}
-            result["failure_check"] = lin.get("check") or "move_ik"
-            result["failure_target"] = _xyz(lin.get("target") or lin.get("ee_requested") or pre)
-            result["ee_requested"] = result["failure_target"]
-            log_state(sim, "fail_pregrasp", extra={"target": result["failure_target"], "check": result["failure_check"]})
-            return Fail("approach", result["failure_reason"], "pick")
-        if refined is not None:
-            queen_xyz = refined
-            # Looked up on the module: the perception_error suite wraps it to inject error.
-            plan_xy = pickup.perceived_xy(sim, queen_xyz)
-            grasp_xy = _grasp_xy_for_roll(sim, plan_xy, surface + grasp_z, geom, approach.get("roll"))
-            # The plan was verified against the long-range estimate. Re-check
-            # the chosen approach on the refined grasp; if the jaws would now
-            # clip a bystander, re-plan from here before going down.
-            if clutter:
-                status = verify_approach(
-                    sim, pre, [grasp_xy[0], grasp_xy[1], surface + grasp_z], clutter,
-                    float(approach["gripper"]), approach.get("roll"), lock, cfg=cfg, target=tid,
-                    margin=HARD_MARGIN if approach.get("degraded") else None,
-                )
-                result["approach_reverify"] = status
-                if status == "ok":
-                    descend_path = getattr(sim, "_cand_path", None) or descend_path
-                if status != "ok":
-                    again = _plan(pre, [grasp_xy[0], grasp_xy[1], surface + grasp_z])
-                    result["approach_replan"] = {k: again.get(k) for k in _plan_keys}
-                    if not again["ok"]:
-                        result["failure_reason"] = (
-                            "NO_COLLISION_FREE_APPROACH" if again.get("reachable") else "IK_NO_SOLUTION"
-                        )
-                        result["failure_check"] = again.get("reason") or "plan_approach"
-                        result["failure_target"] = _xyz(pre)
-                        result["ee_requested"] = result["failure_target"]
-                        log_state(sim, "fail_pregrasp", extra={"target": _xyz(pre), "approach": result["approach_replan"], "check": result["failure_check"]})
-                        return Fail("approach", result["failure_reason"])
-                    approach = again
-                    lock = tuple(approach["lock_joints"])
-                    hold = tuple(j for j in dict.fromkeys((*lock, "wrist_roll")) if j != "wrist_flex")
-                    grasp_lock = tuple(j for j in lock if j != "wrist_flex")
-                    pre = list(approach["pre"])
-                    grasp_xy = list(approach["grasp"][:2])
-                    descend_path = approach.get("path_q")
-                    result["approach_plan"] = {k: approach.get(k) for k in _plan_keys}
-                    if not _apply_approach(approach):
-                        result["failure_reason"] = "IK_NO_SOLUTION"
-                        lin = getattr(sim, "_last_lin_fail", None) or getattr(sim, "_last_ik_fail", None) or {}
-                        result["failure_check"] = lin.get("check") or "move_ik"
-                        result["failure_target"] = _xyz(lin.get("target") or lin.get("ee_requested") or pre)
-                        result["ee_requested"] = result["failure_target"]
-                        log_state(sim, "fail_pregrasp", extra={"target": result["failure_target"], "check": result["failure_check"]})
-                        return Fail("approach", result["failure_reason"])
-                    log_state(sim, "003_pregrasp", extra={"target": _xyz(pre), "replanned": True})
+        queen_xyz = refined
+        # Looked up on the module: the perception_error suite wraps it to inject error.
+        plan_xy = pickup.perceived_xy(sim, queen_xyz)
+        grasp_xy = _grasp_xy_for_roll(sim, plan_xy, surface + grasp_z, geom, approach.get("roll"))
+        # The plan was verified against the long-range estimate. Re-check
+        # the chosen approach on the refined grasp; if the jaws would now
+        # clip a bystander, re-plan from here before going down.
+        if clutter:
+            status = verify_approach(
+                sim, pre, [grasp_xy[0], grasp_xy[1], surface + grasp_z], clutter,
+                float(approach["gripper"]), approach.get("roll"), lock, cfg=cfg, target=tid,
+                margin=HARD_MARGIN if approach.get("degraded") else None,
+            )
+            result["approach_reverify"] = status
+            if status == "ok":
+                descend_path = getattr(sim, "_cand_path", None) or descend_path
+            if status != "ok":
+                again = _plan(pre, [grasp_xy[0], grasp_xy[1], surface + grasp_z])
+                result["approach_replan"] = {k: again.get(k) for k in _plan_keys}
+                if not again["ok"]:
+                    result["failure_reason"] = (
+                        "NO_COLLISION_FREE_APPROACH" if again.get("reachable") else "IK_NO_SOLUTION"
+                    )
+                    result["failure_check"] = again.get("reason") or "plan_approach"
+                    result["failure_target"] = _xyz(pre)
+                    result["ee_requested"] = result["failure_target"]
+                    log_state(sim, "fail_pregrasp", extra={"target": _xyz(pre), "approach": result["approach_replan"], "check": result["failure_check"]})
+                    return Fail("approach", result["failure_reason"])
+                approach = again
+                lock = tuple(approach["lock_joints"])
+                hold = tuple(j for j in dict.fromkeys((*lock, "wrist_roll")) if j != "wrist_flex")
+                grasp_lock = tuple(j for j in lock if j != "wrist_flex")
+                pre = list(approach["pre"])
+                grasp_xy = list(approach["grasp"][:2])
+                descend_path = approach.get("path_q")
+                pickup_clear = bool(clutter) or approach["n_wp"] > 1
+                result["approach_plan"] = {k: approach.get(k) for k in _plan_keys}
+
+    if not _apply_approach(approach):
+        result["failure_reason"] = "IK_NO_SOLUTION"
+        lin = getattr(sim, "_last_lin_fail", None) or getattr(sim, "_last_ik_fail", None) or {}
+        result["failure_check"] = lin.get("check") or "move_ik"
+        result["failure_target"] = _xyz(lin.get("target") or lin.get("ee_requested") or pre)
+        result["ee_requested"] = result["failure_target"]
+        log_state(sim, "fail_pregrasp", extra={"target": result["failure_target"], "check": result["failure_check"]})
+        return Fail("approach", result["failure_reason"], "pick")
+    result["pregrasp_reached"] = True
+    log_state(sim, "003_pregrasp", extra={"target": _xyz(pre), "approach_gripper": result.get("approach_gripper"), "approach_roll": approach.get("roll")})
+
+    if not queen_upright(sim.object_pose(tid)[1]):
+        result["failure_reason"] = "APPROACH_COLLISION"
+        result["failure_check"] = "queen_upright"
+        result["failure_target"] = _xyz(pre)
+        log_state(sim, "fail_pregrasp_knock")
+        return Fail("approach", result["failure_reason"], "pick")
 
     result["pose_used_for_grasp"] = [float(plan_xy[0]), float(plan_xy[1]), float(np.asarray(queen_xyz)[2])]
     result["perception_error"] = [
