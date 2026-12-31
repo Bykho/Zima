@@ -466,10 +466,14 @@ def _roll_holding_if_held(sim: Sim, target_roll: float) -> bool:
 def _choose_carry_roll(
     sim: Sim,
     reaches,
+    *,
+    current_failed: bool = False,
 ) -> bool:
     """If the current roll cannot reach, roll to the nearest one that can.
 
-    The piece stays held. Returns True only when the wrist actually turned
+    A chained IK probe can accept the current roll and the physics move can
+    still stop short of the next point. After that miss, search the other
+    rolls. The piece stays held. Returns True only when the wrist turned
     onto a reaching roll.
     """
     cur = float(sim.qpos()["wrist_roll"])
@@ -478,7 +482,8 @@ def _choose_carry_roll(
     ctrl0 = sim.data.ctrl.copy()
     with sim.probe():
         try:
-            current_reaches = bool(reaches(cur))
+            if not current_failed:
+                current_reaches = bool(reaches(cur))
             if not current_reaches:
                 for roll in _carry_rolls(sim):
                     if abs(roll - cur) < 1e-3:
@@ -510,7 +515,8 @@ def _roll_to_reach_point(
         finally:
             sim.set_qpos(snap, hold=True)
 
-    return _choose_carry_roll(sim, reaches)
+    # The move already failed, so the current roll did not reach this point.
+    return _choose_carry_roll(sim, reaches, current_failed=True)
 
 
 def _roll_to_reach_chain(
@@ -532,7 +538,9 @@ def _roll_to_reach_chain(
         finally:
             sim.set_qpos(snap, hold=True)
 
-    return _choose_carry_roll(sim, reaches)
+    # Called after the carry move failed. The pre-move chain probe can pass
+    # and the follow can still stop short, so do not keep the current roll.
+    return _choose_carry_roll(sim, reaches, current_failed=True)
 
 
 def _held_carry_goal(sim: Sim, tid: str, dest_xy) -> np.ndarray:
