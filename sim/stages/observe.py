@@ -8,6 +8,7 @@ from pickup import (
     _perceiving,
     _reach_observe,
     _xyz,
+    piece_top_xyz,
     bowl_contains,
     grasp_acquired,
     locate_queen,
@@ -62,13 +63,20 @@ def locate(m: Move):
         log_state(sim, "002_observe", extra={"from_nest": True, "target": _xyz(queen_xyz)})
     elif use_vision:
         prior = square_to_world(source, cfg, z=surface)
-        look = _reach_observe(sim, cfg, prior, tid)
+        top = piece_top_xyz(cfg, tid, source)
+        look = _reach_observe(sim, cfg, top, tid)
         if look is None:
-            _record_look_fail(sim, result, prior)
+            _record_look_fail(sim, result, top)
             log_state(sim, "fail_observe", extra={"target": result["failure_target"], "check": result["failure_check"]})
             return Fail("observe", result["failure_reason"], "pick")
         log_state(sim, "002_observe", extra={"target": _xyz(look)})
         queen_xyz = locate_queen(sim, cfg, result, source)
+        if queen_xyz is not None and result.get("top_in_frame") is False:
+            result["failure_reason"] = "LOOK_FAIL"
+            result["failure_check"] = "wrist_sees_point"
+            result["failure_target"] = _xyz(top)
+            log_state(sim, "fail_observe", extra={"target": _xyz(top), "check": "wrist_sees_point"})
+            return Fail("observe", result["failure_reason"], "pick")
         if queen_xyz is None and tid not in sim.known:
             result["failure_reason"] = "PERCEPTION_FAIL"
             result["queen_detected"] = False
