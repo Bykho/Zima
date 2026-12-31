@@ -1141,9 +1141,80 @@ def find_observe_poses(sim: Sim, cfg: dict, target_xyz, report: dict | None = No
         cands,
         reset=lambda: _reset_ik_seed(sim, cfg),
         upright=True,
-        accept=lambda _c: wrist_sees_point(sim, target),
+        accept=lambda cand: _observe_can_see(sim, cand, target),
         report=report,
     )
+
+
+def _observe_roll_samples(sim: Sim) -> list[float]:
+    """Wrist-roll grid across the joint range. Camera aim is a roll search."""
+    lo, hi = sim.model.jnt_range[sim._joint["wrist_roll"]]
+    n = max(9, int(np.ceil(float(hi - lo) / 0.25)) + 1)
+    return [float(v) for v in np.linspace(float(lo), float(hi), n)]
+
+
+def _observe_aim_q(sim: Sim, hover, target) -> dict | None:
+    """Joint pose at `hover` whose wrist camera sees `target`. Restores qpos."""
+    snap = sim.qpos()
+    hover = [float(hover[0]), float(hover[1]), float(hover[2])]
+    try:
+        pos, _ = sim.site_pose(EE_SITE)
+        if wrist_sees_point(sim, target) and float(np.linalg.norm(pos - np.asarray(hover))) <= 0.015:
+            return {n: float(snap[n]) for n in (*ARM_JOINTS, "gripper")}
+        cur = float(snap["wrist_roll"])
+        rolls = sorted(_observe_roll_samples(sim), key=lambda r: abs(r - cur))
+        for roll in rolls:
+            q = dict(snap)
+            q["wrist_roll"] = float(roll)
+            sim.set_qpos(q, hold=True)
+            if not solve_ik(sim, hover, lock_joints=("wrist_roll",)):
+                continue
+            pos, _ = sim.site_pose(EE_SITE)
+            if float(np.linalg.norm(pos - np.asarray(hover))) > 0.0075:
+                continue
+            if wrist_sees_point(sim, target):
+                now = sim.qpos()
+                return {n: float(now[n]) for n in (*ARM_JOINTS, "gripper")}
+        return None
+    finally:
+        sim.set_qpos(snap, hold=True)
+
+
+def _observe_can_see(sim: Sim, hover, target) -> bool:
+    """True if some wrist roll at this hover puts target_xyz in the D405 view."""
+    return _observe_aim_q(sim, hover, target) is not None
+
+
+def _aim_observe(sim: Sim, hover, target) -> bool:
+    """Servo the wrist so the camera sees `target` while the EE stays at `hover`."""
+    if wrist_sees_point(sim, target):
+        return True
+    q = _observe_aim_q(sim, hover, target)
+    if q is None:
+        return False
+    move_qpos(sim, q, duration=0.45, physics=True)
+    if wrist_sees_point(sim, target):
+        return True
+    # Tracking missed the planned roll. Try the remaining seeing rolls under physics.
+    hover = [float(hover[0]), float(hover[1]), float(hover[2])]
+    snap = sim.qpos()
+    cur = float(snap["wrist_roll"])
+    for roll in sorted(_observe_roll_samples(sim), key=lambda r: abs(r - cur)):
+        q = dict(snap)
+        q["wrist_roll"] = float(roll)
+        sim.set_qpos(q, hold=True)
+        ok = bool(solve_ik(sim, hover, lock_joints=("wrist_roll",)))
+        pos, _ = sim.site_pose(EE_SITE)
+        planned = {n: float(sim.qpos()[n]) for n in (*ARM_JOINTS, "gripper")}
+        sees = bool(ok and float(np.linalg.norm(pos - np.asarray(hover))) <= 0.0075 and wrist_sees_point(sim, target))
+        sim.set_qpos(snap, hold=True)
+        if not sees:
+            continue
+        move_qpos(sim, planned, duration=0.35, physics=True)
+        snap = sim.qpos()
+        if wrist_sees_point(sim, target):
+            return True
+    return bool(wrist_sees_point(sim, target))
 
 
 def _own_hand_hides(sim: Sim, target_xyz) -> bool:
@@ -1181,13 +1252,18 @@ def _reach_observe(sim: Sim, cfg: dict, target_xyz, tid: str) -> list[float] | N
         for look in looks:
             last_look = look
             if _safe_lin(sim, look, cfg, lock, obstacles=obstacles, skip={tid}, duration=duration):
+                if not _aim_observe(sim, look, target_xyz):
+                    sim._last_look_fail = {"check": "wrist_sees_point", "target": list(look)}
+                    continue
                 if not _own_hand_hides(sim, target_xyz):
                     return look
                 hidden = hidden or look
                 sim._last_look_fail = {"check": "_own_hand_hides", "target": list(look)}
         if hidden is not None and _safe_lin(sim, hidden, cfg, lock, obstacles=obstacles, skip={tid}, duration=duration):
-            return hidden
-        if looks:
+            if _aim_observe(sim, hidden, target_xyz):
+                return hidden
+            sim._last_look_fail = {"check": "wrist_sees_point", "target": list(hidden)}
+        if looks and sim._last_look_fail is None:
             lin = getattr(sim, "_last_lin_fail", None) or {}
             sim._last_look_fail = {
                 "check": lin.get("check") or "_safe_lin",
