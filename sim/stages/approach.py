@@ -11,7 +11,6 @@ from mj import ARM_JOINTS, Sim
 import pickup
 from pickup import (
     _drive_arm,
-    _grasp_xy_for_roll,
     _reach_observe,
     _tid,
     _xyz,
@@ -149,7 +148,7 @@ def jaw_snapshot(sim: Sim, object_id: str | None = None) -> dict:
 
 def run(m: Move, planner=plan_approach):
     """Look again if the piece has no shape fit yet, plan the approach, follow it down to the grasp."""
-    sim, cfg, sc, result, tid, surface, source, use_vision, queen_xyz, grasp_z, geom, open_g, plan_xy, grasp_xy, pre, actual = m.sim, m.cfg, m.sc, m.result, m.tid, m.surface, m.source, m.use_vision, m.queen_xyz, m.grasp_z, m.geom, m.open_g, m.plan_xy, m.grasp_xy, m.pre, m.actual
+    sim, cfg, sc, result, tid, surface, source, use_vision, queen_xyz, grasp_z, open_g, plan_xy, grasp_xy, pre, actual = m.sim, m.cfg, m.sc, m.result, m.tid, m.surface, m.source, m.use_vision, m.queen_xyz, m.grasp_z, m.open_g, m.plan_xy, m.grasp_xy, m.pre, m.actual
     clutter = [n for n in obstacle_bodies(sim, skip={tid}) if n != "board"]
     result["occupied_neighbors"] = sorted(clutter)
 
@@ -180,25 +179,18 @@ def run(m: Move, planner=plan_approach):
         # Looked up on the module: the perception_error suite wraps it to inject error.
         plan_xy = pickup.perceived_xy(sim, queen_xyz)
 
-    def _grasp_for_roll(roll: float | None) -> list[float]:
-        # The pinch axis rotates with wrist roll, so the fixed-pad shift does too.
-        xy = _grasp_xy_for_roll(sim, plan_xy, surface + grasp_z, geom, roll)
-        return [xy[0], xy[1], surface + grasp_z]
-
     approach = planner(
         sim,
         pre,
         [grasp_xy[0], grasp_xy[1], surface + grasp_z],
         open_g,
         clutter,
-        source=None if sc.get("_from_nest") else source,
         cfg=cfg,
-        scenario=sc,
-        grasp_for_roll=_grasp_for_roll,
+        piece_xy=plan_xy,
         target=tid,
     )
     pre = list(approach["pre"])
-    _plan_keys = ("ok", "roll", "gripper", "tried", "reachable", "rank", "reason", "pre_offset_xy", "block", "statuses", "degraded", "min_gap_mm")
+    _plan_keys = ("ok", "roll", "turn_deg", "side_mm", "gripper", "tried", "reachable", "reason", "block", "statuses", "degraded", "min_gap_mm")
     result["approach_plan"] = {k: approach.get(k) for k in _plan_keys}
     if not approach["ok"]:
         result["failure_reason"] = (

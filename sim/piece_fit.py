@@ -22,6 +22,8 @@ _INLIER_M = 0.003
 _MIN_INLIER_FRAC = 0.6
 _MIN_POINTS = 20
 _ITERS = 12
+_YAW_ARM_M = 0.01  # yaw is solved as arc length at about a piece radius, so all three unknowns are in metres
+_YAW_STARTS_DEG = range(0, 360, 45)
 
 
 def piece_shape(sim, body: str) -> list[tuple]:
@@ -66,17 +68,20 @@ def _residual(pts: np.ndarray, shape: list[tuple], x: np.ndarray, surface: float
 def _fit(pts, shape, x0, surface):
     x = np.asarray(x0, dtype=float)
     eps = np.array([1e-4, 1e-4, 1e-3])
+    # One damping term covers x, y and yaw. In radians, yaw's curvature is far
+    # below it and yaw stays where it started.
+    scale = np.array([1.0, 1.0, 1.0 / _YAW_ARM_M])
     for _ in range(_ITERS):
         r = _residual(pts, shape, x, surface)
         w = np.abs(r) < max(_INLIER_M, 3.0 * float(np.median(np.abs(r))))
         if w.sum() < _MIN_POINTS:
             break
         J = np.stack([(_residual(pts[w], shape, x + e, surface) - r[w]) / e[i]
-                      for i, e in enumerate(np.diag(eps))], axis=1)
+                      for i, e in enumerate(np.diag(eps))], axis=1) * scale
         H = J.T @ J
         step = -np.linalg.solve(H + 1e-3 * np.trace(H) / 3.0 * np.eye(3) + 1e-12 * np.eye(3), J.T @ r[w])
-        x = x + step
-        if np.hypot(step[0], step[1]) < 1e-5:
+        x = x + step * scale
+        if np.linalg.norm(step) < 1e-5:
             break
     r = np.abs(_residual(pts, shape, x, surface))
     inl = r < _INLIER_M
@@ -101,7 +106,7 @@ def fit_upright_xy(obs: RgbdObservation, cfg: dict, shape: list[tuple], seed_xy)
     if len(pts) < _MIN_POINTS:
         return None
     best = None
-    for yaw in np.radians([0.0, 90.0, 180.0, 270.0]):
+    for yaw in np.radians(_YAW_STARTS_DEG):
         x, frac, cost = _fit(pts, shape, [sx, sy, yaw], surface)
         if best is None or cost < best[2]:
             best = (x, frac, cost)

@@ -417,13 +417,6 @@ def test_planned_descend_tracks_xy():
     )
 
 
-def _raised_arm(x: float, y: float) -> Sim:
-    """An arm on a 60 mm riser, where a fast swing brings the hand close to the shoulder."""
-    cfg = load_config()
-    cfg["sim"]["arm_base_position"] = [x, y, 0.0624]
-    return Sim(cfg=cfg)
-
-
 _ARM = {"base", "shoulder", "upper_arm", "lower_arm", "wrist", "gripper", "moving_jaw_so101_v1", "camera_mount"}
 
 
@@ -448,10 +441,12 @@ def _watch_arm(sim) -> dict:
 
 
 def test_fast_carry_stays_on_path():
-    """One leg of the a2a4 carry: 46 deg of lift and 25 of elbow, asked for in 0.08 s."""
+    """46 deg of lift and 25 of elbow asked for in 0.08 s, with the arm 60 mm up, where lag brings the hand into the shoulder."""
     from ik import move_ik
 
-    sim = _raised_arm(0.078, 0.045)
+    cfg = load_config()
+    cfg["sim"]["arm_base_position"] = [0.078, 0.045, 0.0624]
+    sim = Sim(cfg=cfg)
     sim.pose_arm_for_setup({"shoulder_pan": 0.3455, "shoulder_lift": 0.2286, "elbow_flex": 0.6185,
                             "wrist_flex": 1.458, "wrist_roll": -1.4062, "gripper": -0.0708})
     sim.step(20)
@@ -470,7 +465,7 @@ def test_blocked_scan_drive_goes_round():
     from clearance import drive_hit, plan_drive
     from ik import move_qpos
 
-    sim = _raised_arm(0.08, 0.047)
+    sim = Sim()
     sim.pose_arm_for_setup({"shoulder_pan": -1.281, "shoulder_lift": -0.575, "elbow_flex": 0.688,
                             "wrist_flex": 1.487, "wrist_roll": -2.05, "gripper": 0.0})
     goal = {"shoulder_pan": -0.407, "shoulder_lift": -0.934, "elbow_flex": 0.704,
@@ -492,9 +487,9 @@ def test_leaning_grip_clears_board():
     """The hand leans 28 deg at h2, so at this roll one jaw corner hangs lower than the grip point."""
     from clearance import JAW_BODIES, closest_pair, plan_approach
 
-    sim = _raised_arm(0.08, 0.045)
+    sim = Sim()
     xy = square_to_world("h2", load_config())
-    plan = plan_approach(sim, [xy[0], xy[1], 0.12], [xy[0], xy[1], 0.03], 0.2, [], force_roll=-0.59, lock_roll=True)
+    plan = plan_approach(sim, [xy[0], xy[1], 0.10], [xy[0], xy[1], 0.03], 0.2, [], force_roll=-0.59, lock_roll=True)
     gap = None
     if plan["ok"]:
         sim.set_qpos(plan["path_q"][-1])

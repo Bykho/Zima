@@ -3,7 +3,7 @@
 No square-name special cases, no motion planner. Camera/perception unused.
 When occupied neighbors sit along the open-jaw axis, the approach aperture
 is the smallest change that keeps those fingers out of neighbor columns.
-Grasp EE XY, close target, and empty-board opening stay frozen.
+The hand goes down beside the piece at the angle it really has, never through it.
 """
 
 from __future__ import annotations
@@ -14,29 +14,26 @@ import numpy as np
 
 from ik import solve_ik, solve_ik_down
 from mj import ARM_JOINTS, probing
-from occupancy import neighbor_occupancy
 from robot import MIN_OPEN_RAD
-from squares import parse_square
 
 JAW_BODIES = ("gripper", "moving_jaw_so101_v1")
 CAMERA_BODIES = ("camera_mount",)
 
 
-# Clutter-aware approach: small candidate set around the existing grasp.
-# Grasp XY is frozen. No camera, no RRT. Wrist-roll + aperture only.
 APPROACH_BODIES = ("gripper", "moving_jaw_so101_v1", "camera_mount", "wrist", "lower_arm")
 PALM_BODIES = ("gripper", "camera_mount", "wrist")
-JAW_ONLY_BODIES = ("gripper", "moving_jaw_so101_v1")
-_ROLL_GRID_RAD = 0.35
+_ROLL_GRID_RAD = 0.175
 # Kinematic clearance the plan must keep to every bystander along the
 # approach. Covers ctrl tracking error (~1-2 mm) plus close-range perception
 # error (~1-3 mm). Overridable via sim.pickup.approach_margin_mm.
 _APPROACH_MARGIN = 0.003
-# The jaws straddle the target on the way down. A kinematic brush of up to
-# 2 mm against the target's head is harmless (the pinch closes on it right
-# after); a jaw landing on top of the piece shows up as several mm of
-# interference and is rejected.
-_TARGET_MARGIN = -0.002
+# The fixed jaw goes down this far from the piece, so that a small error in the
+# seen position does not put it on top, and the moving jaw does the closing.
+_JAW_CLEAR_M = 0.002
+# Sideways shifts of the jaws along the piece, to get past a neighbour. The
+# pads are 4 mm to each side, and a round piece slips off at their edge.
+_SIDE_SHIFTS_M = (0.0, 0.0015, -0.0015, 0.003, -0.003)
+_SHIFT_COST_DEG_PER_M = 3000.0  # what a shift costs against turning the piece
 # Below this the approach is a physical hit, not a close pass: never chosen.
 HARD_MARGIN = 0.0005
 _HARD_MARGIN = HARD_MARGIN
@@ -47,7 +44,6 @@ _EXTRACT_MARGIN = 0.002
 # along the pinch axis unless the roll points it at an empty square or the
 # aperture comes down to ~40 mm.
 _APERTURE_LADDER = (0.6, 0.42, 0.30, 0.20)
-_PRE_OFFSET_SCALE = 0.55
 # Bystanders farther than this from the grasp cannot be reached by the
 # gripper/wrist envelope during approach; skipping them keeps the dense
 # check cheap.
@@ -631,32 +627,44 @@ def _clip_roll(sim, value: float) -> float:
 
 _UP = np.array([0.0, 0.0, 1.0])
 _CLIMB_STEP = 0.008
+# Placing the hand: how far down past the piece it is checked, and when it is good enough.
+_PLACE_RISE_M = 0.06
+_PLACE_TOL_M = 0.0005
+_GRIP_TOL_M = 0.0003
+_PLACE_ITERS = 8
+_SQUEEZE_STEP_DEG = 5.0
 
 
-def _climb(sim, pre, grasp, roll: float, gripper: float) -> list[dict] | None:
-    """Joint path from `pre` down to `grasp`, solved from the grasp up, or None.
-
-    The hand takes its least lean at the grasp and keeps that angle as far up
-    as the arm allows, so the jaws go down along the piece instead of
-    swinging through it.
-    """
+def _grip_pose(sim, grasp, roll: float, gripper: float) -> np.ndarray | None:
+    """Move to the grip at `grasp` with the least lean. World-up in the hand's frame there, or None if out of reach."""
     sim.set_qpos({**sim.qpos(), "gripper": float(gripper), "wrist_roll": _clip_roll(sim, roll)}, hold=True)
-    if not solve_ik_down(sim, grasp, lock_joints=("wrist_roll",)):
+    if not solve_ik_down(sim, grasp, lock_joints=("wrist_roll",), pos_tol=_GRIP_TOL_M):
         return None
     _, R = sim.site_pose("gripperframe")
-    v_local = np.asarray(R, dtype=float).reshape(3, 3).T @ _UP
+    return np.asarray(R, dtype=float).reshape(3, 3).T @ _UP
+
+
+def _climb(sim, pre, grasp, v_local, clear) -> tuple[list[dict], str | None]:
+    """Joint path from `pre` down to the current grip, and why it is blocked (None if it is not).
+
+    Solved from the grip up at the grip's own hand angle, so the jaws go down
+    along the piece instead of swinging through it. It starts as high as the
+    arm can hold that angle. `clear()` says what blocks the current pose.
+    """
     path = [sim.qpos()]
     pre, grasp = np.asarray(pre, dtype=float), np.asarray(grasp, dtype=float)
     n = max(1, int(np.ceil(np.linalg.norm(pre - grasp) / _CLIMB_STEP)))
+    why = clear()
     for i in range(1, n + 1):
-        if not _hold_angle(sim, grasp + (pre - grasp) * i / n, v_local):
-            return None
+        if why or not _hold_angle(sim, grasp + (pre - grasp) * i / n, v_local):
+            break
         path.append(sim.qpos())
-    return path[::-1]
+        why = clear()
+    return path[::-1], why
 
 
 def _hold_angle(sim, xyz, v_local) -> bool:
-    if not solve_ik_down(sim, xyz, lock_joints=("wrist_roll",), x_axis=_UP, local_axis=v_local, tilt_tol_deg=1.0, ori_weight=0.3):
+    if not solve_ik_down(sim, xyz, lock_joints=("wrist_roll",), x_axis=_UP, local_axis=v_local, pos_tol=_GRIP_TOL_M, tilt_tol_deg=1.0, ori_weight=0.3):
         return False
     pos, _ = sim.site_pose("gripperframe")
     return float(np.linalg.norm(np.asarray(pos) - np.asarray(xyz))) <= 0.0075
@@ -675,100 +683,114 @@ def _above(sim, z_safe: float) -> list[dict]:
     return out[::-1]
 
 
-_LEVEL_PADS_TILT_DEG = 3.0
+def _half_extents(sim, gids: np.ndarray, d: np.ndarray) -> np.ndarray:
+    """Half the size of each geom along the world direction `d`."""
+    import mujoco
+
+    G = mujoco.mjtGeom
+    out = []
+    for g in gids:
+        a = np.asarray(sim.data.geom_xmat[g], dtype=float).reshape(3, 3).T @ d
+        size, kind = sim.model.geom_size[g], int(sim.model.geom_type[g])
+        if kind in (G.mjGEOM_CYLINDER, G.mjGEOM_CAPSULE):
+            out.append(size[1] * abs(a[2]) + size[0] * (np.hypot(a[0], a[1]) if kind == G.mjGEOM_CYLINDER else 1.0))
+        elif kind == G.mjGEOM_BOX:
+            out.append(float(np.abs(a) @ size))
+        else:
+            out.append(size[0])
+    return np.asarray(out, dtype=float)
+
+
+_PAD_HALF_HEIGHT_M = 0.005
+
+
+def _span(sim, body: str, z: float, d: np.ndarray) -> tuple[float, float]:
+    """Where `body` starts and ends along the horizontal direction `d`, from its origin, at the height of the pads."""
+    gids, _ = _geoms_of(sim, [body])
+    at = np.abs(sim.data.geom_xpos[gids, 2] - z) <= _half_extents(sim, gids, _UP) + _PAD_HALF_HEIGHT_M
+    gids = gids[at] if at.any() else gids
+    mid = (sim.data.geom_xpos[gids] - sim.object_pose(body)[0]) @ d
+    half = _half_extents(sim, gids, d)
+    return float((mid - half).min()), float((mid + half).max())
+
+
+def _squeeze_turn_deg(sim, target: str | None, z: float) -> float:
+    """How far closing the jaws from the current pose would turn the piece.
+
+    It tips by the lean across the jaws, and turns until it is narrowest
+    between them, which for a round piece is not at all.
+    """
+    _, R = sim.site_pose("gripperframe")
+    axis = np.asarray(R, dtype=float).reshape(3, 3)[:, 2]
+    tip = float(np.degrees(np.arcsin(min(1.0, abs(axis[2])))))
+    if target is None:
+        return tip
+    heading = float(np.arctan2(axis[1], axis[0]))
+
+    def width(deg: float) -> float:
+        a = heading + np.radians(deg)
+        lo, hi = _span(sim, target, z, np.array([np.cos(a), np.sin(a), 0.0]))
+        return hi - lo
+
+    turns = []
+    for way in (1, -1):
+        turn = 0
+        while turn < 90 and width(way * (turn + 1)) < width(way * turn) - 1e-6:
+            turn += 1
+        turns.append(turn)
+    return tip + (min(t for t in turns if t) if any(turns) else 0)
 
 
 @probing
-def _grasp_tilt_deg(sim, grasp, roll: float) -> float:
-    """Gripper +X tilt from world-down at the grasp with `roll` locked (0 if unreachable)."""
-    q = sim.qpos()
-    q["wrist_roll"] = float(roll)
-    sim.set_qpos(q, hold=True)
-    if not solve_ik_down(sim, grasp, lock_joints=("wrist_roll",)):
-        return 0.0
-    _, R = sim.site_pose("gripperframe")
-    return float(np.degrees(np.arccos(np.clip(-R[2, 0], -1.0, 1.0))))
+def _place_hand(sim, grasp, roll: float, gripper: float, target: str, side: float) -> np.ndarray | None:
+    """Grip point near `grasp` with the fixed jaw _JAW_CLEAR_M off the piece at `grasp`, all the way down.
+
+    From the piece's shape and the angle the hand really has there. `side` is
+    how far the pads sit from the middle of the piece. None if out of reach.
+    """
+    grasp = np.asarray(grasp, dtype=float)
+    gids, _ = _geoms_of(sim, [target])
+    off = np.append(grasp[:2] - sim.object_pose(target)[0][:2], 0.0)
+    out = grasp.copy()
+    for i in range(_PLACE_ITERS):
+        if _grip_pose(sim, out, roll, gripper) is None:
+            return None
+        _, R = sim.site_pose("gripperframe")
+        axis = np.asarray(R, dtype=float).reshape(3, 3)[:2, 2]
+        axis = np.append(axis / np.linalg.norm(axis), 0.0)
+        along = np.array([-axis[1], axis[0], 0.0])
+        hand = np.asarray(sim.site_pose("gripperframe")[0], dtype=float) - grasp
+        if i == 0:
+            near = _span(sim, target, float(grasp[2]), axis)[0] - _JAW_CLEAR_M - float((np.asarray(sim.geom_xpos("fixed_jaw_sph_tip1"), dtype=float) - grasp) @ axis)
+        else:
+            near, rest = 1.0, sim.data.geom_xpos[gids].copy()
+            for drop in np.arange(0.0, _PLACE_RISE_M, _CLIMB_STEP / 2):
+                sim.data.geom_xpos[gids] = rest + off - drop * _UP
+                near = min(near, _min_gap(sim, ("gripper",), [target]) - _JAW_CLEAR_M)
+            sim.data.geom_xpos[gids] = rest
+        shift = near * axis + (side - float(hand @ along)) * along
+        if i and np.linalg.norm(shift) < _PLACE_TOL_M:
+            return out
+        out = out + shift
+    return out
 
 
 @probing
-def _level_pads_roll(sim, grasp, base_roll: float) -> float:
-    """Roll that puts the pinch axis horizontal when a vertical pinch is out of reach.
-
-    On the g/h files the wrist cannot point straight down (18-30 deg tilt in
-    the arm's radial plane). If the pinch axis lies in that plane one pad
-    lands lower than the other and closing tips the piece 20-30 deg. Rolling
-    so gripper local Z is horizontal puts both pads at the same height; the
-    remaining tilt is along the pad width, which a cylinder does not mind.
-    Below the tilt threshold the natural roll is kept.
-    """
-    q = sim.qpos()
-    q["wrist_roll"] = float(base_roll)
-    sim.set_qpos(q, hold=True)
+def _level_rolls(sim, grasp, roll: float) -> list[float]:
+    """The wrist rolls, one per jaw side, that keep the jaws level at the hand's least lean."""
+    sim.set_qpos({"wrist_roll": roll}, hold=True)
     if not solve_ik_down(sim, grasp, lock_joints=("wrist_roll",)):
-        return base_roll
+        return []
     _, R = sim.site_pose("gripperframe")
-    tilt = float(np.degrees(np.arccos(np.clip(-R[2, 0], -1.0, 1.0))))
-    if tilt < _LEVEL_PADS_TILT_DEG:
-        return base_roll
-    y_z, z_z = float(R[2, 1]), float(R[2, 2])
-    if abs(y_z) < 1e-6 and abs(z_z) < 1e-6:
-        return base_roll
-    # Rolling by phi about local X: z(phi) = cos(phi) z0 + sin(phi) y0 (or the
-    # mirror, depending on joint sign). Test both and keep the level one.
-    best_roll, best_err = base_roll, abs(z_z)
-    for phi in (np.arctan2(-z_z, y_z), np.arctan2(z_z, -y_z), np.arctan2(-z_z, y_z) + np.pi, np.arctan2(z_z, -y_z) + np.pi):
-        cand = _clip_roll(sim, base_roll + float(phi))
-        q["wrist_roll"] = cand
-        sim.set_qpos(q, hold=True)
-        if not solve_ik_down(sim, grasp, lock_joints=("wrist_roll",)):
+    lo, hi = sim.joint_limits()["wrist_roll"]
+    turn = float(np.arctan2(R[2, 2], R[2, 1]))
+    out = []
+    for r in (roll + s * turn + k * np.pi for s in (1, -1) for k in (-1, 0, 1)):
+        if not lo <= r <= hi or any(abs(r - x) < 0.02 for x in out):
             continue
-        _, Rc = sim.site_pose("gripperframe")
-        err = abs(float(Rc[2, 2]))
-        if err < best_err - 1e-3:
-            best_roll, best_err = cand, err
-    return float(best_roll)
-
-
-def approach_xy_offsets(source: str | None, occ: dict[str, str], cfg: dict | None) -> list[tuple[float, float]]:
-    """Pregrasp XY shifts away from occupied neighbors. Grasp XY stays frozen.
-
-    Starting-rank clutter is usually denser toward the board interior, so the
-    first nonzero offset is typically off the back rank — still generic: it
-    follows occupancy, not square names.
-    """
-    out: list[tuple[float, float]] = [(0.0, 0.0)]
-    if not source or not occ:
-        return out
-    size = float((cfg or {}).get("sim", {}).get("board", {}).get("square_size", 0.0375))
-    # Gripper envelope does not shrink with the board. Floor the step so
-    # tighter squares still lean the pregrasp off the neighboring pawn.
-    step = max(0.032, _PRE_OFFSET_SCALE * size)
-    file_i, rank = parse_square(source)
-    acc = np.zeros(2)
-    for sq in occ:
-        fi, r = parse_square(sq)
-        acc += np.array([float(fi - file_i), float(r - rank)])
-    if float(np.linalg.norm(acc)) < 0.25:
-        acc = np.array([file_i - 3.5, rank - 4.5])
-    else:
-        acc = -acc
-    n = float(np.linalg.norm(acc))
-    if n < 1e-9:
-        return out
-    u = acc / n
-    raw = [
-        (float(u[0] * step), float(u[1] * step)),
-        (float(u[0] * step * 1.8), float(u[1] * step * 1.8)),
-        (float(u[0] * step), 0.0),
-        (0.0, float(u[1] * step)),
-    ]
-    seen = {(0.0, 0.0)}
-    for dx, dy in raw:
-        key = (round(dx, 4), round(dy, 4))
-        if key in seen or (abs(dx) < 1e-4 and abs(dy) < 1e-4):
-            continue
-        seen.add(key)
-        out.append((dx, dy))
+        sim.set_qpos({"wrist_roll": r}, hold=True)
+        if abs(sim.site_pose("gripperframe")[1][2, 2]) < 0.01:
+            out.append(float(r))
     return out
 
 
@@ -894,16 +916,15 @@ def _close_sweep_gap(sim, open_g: float, neighbors: list[str], tgt: list[str]) -
     return float(worst)
 
 
-def _jaws_over_board(sim, q: dict) -> float:
-    """Gap between the jaws and the board at joints `q`. Leaves the arm there."""
-    sim.set_qpos(q, hold=True)
+def _jaws_over_board(sim) -> float:
+    """Gap between the jaws and the board."""
     return _min_gap(sim, JAW_BODIES, ["board"])
 
 
 @probing
 def _candidate_clear(
     sim,
-    pre,
+    rise,
     grasp,
     neighbors: list[str],
     gripper: float,
@@ -914,46 +935,55 @@ def _candidate_clear(
     require_extract: bool = True,
     target: str | None = None,
     margin: float | None = None,
+    place=None,
 ) -> dict:
-    """Plan and check one (pre, roll, aperture): {"status", "gap", "path_q", "drive_q"}.
+    """Plan and check one (roll, aperture): {"status", "gap", "path_q", "drive_q"}.
 
     status is 'ok', 'ik', 'self', 'collision', 'target', 'extract' or 'drive'.
-    path_q goes from pre down to the grasp and drive_q from the current pose to
-    its first pose. Both are what the arm then follows. Every pose keeps `margin`
-    from every bystander and SELF_MARGIN between arm links, and the jaws do not
-    land on the target on the way down (they close on it afterwards) or reach
-    the board: "grasp" is the grip after raising it for that. 'collision'
-    still returns its paths, for the near-miss fallback.
+    path_q goes from `grasp + rise` down to the grasp and drive_q from the
+    current pose to its first pose. Both are what the arm then follows. Every
+    pose keeps `margin` from every bystander and SELF_MARGIN between arm links,
+    and on the way down the hand touches neither the target (the jaws close on
+    it afterwards) nor the board: "grasp" is the grip after raising it for that.
+    `place(z)` gives the grip point at another height. 'collision' still
+    returns its paths, for the near-miss fallback.
     """
     margin = approach_margin_m(cfg) if margin is None else float(margin)
     start = {**sim.qpos(), "gripper": float(gripper)}
     tgt = [target] if target else []
-    path = _climb(sim, pre, grasp, roll, gripper)
-    dip = 0.0 if path is None else SELF_MARGIN - _jaws_over_board(sim, path[-1])
+    grasp = np.asarray(grasp, dtype=float)
+    v_local = _grip_pose(sim, grasp, roll, gripper)
+    dip = 0.0 if v_local is None else SELF_MARGIN - _jaws_over_board(sim)
     if dip > 0.0:
         # A leaning hand holds one jaw corner lower than the other: grip that much higher.
-        grasp = np.asarray(grasp, dtype=float) + [0.0, 0.0, dip]
-        path = _climb(sim, pre, grasp, roll, gripper)
-    if path is None:
+        grasp = grasp + [0.0, 0.0, dip] if place is None else place(float(grasp[2]) + dip)
+        v_local = None if grasp is None else _grip_pose(sim, grasp, roll, gripper)
+    if v_local is None:
         return {"status": "ik"}
-    if _jaws_over_board(sim, path[-1]) < _HARD_MARGIN:
+    if _jaws_over_board(sim) < _HARD_MARGIN:
         return {"status": "collision", "hit": closest_pair(sim, JAW_BODIES, ["board"])}
     worst = 1.0
-    for q in path:
-        sim.set_qpos(q, hold=True)
+
+    def blocked() -> str | None:
+        nonlocal worst
         if self_gap(sim) < SELF_MARGIN:
-            return {"status": "self", "hit": _self_pair(sim)}
+            return "self"
         worst = min(worst, neighbor_approach_gap(sim, neighbors))
         if worst < _HARD_MARGIN:
-            return {"status": "collision", "hit": closest_pair(sim, APPROACH_BODIES, neighbors)}
-        if tgt and _min_gap(sim, JAW_ONLY_BODIES, tgt) < _TARGET_MARGIN:
-            return {"status": "target"}
+            return "collision"
+        return "target" if tgt and _min_gap(sim, APPROACH_BODIES, tgt) < _HARD_MARGIN else None
+
     # At the grasp the moving jaw swings through everything between the open
     # aperture and the piece. Walk it until the pad is well into the target.
-    worst = min(worst, _close_sweep_gap(sim, gripper, neighbors, tgt))
+    worst = _close_sweep_gap(sim, gripper, neighbors, tgt)
     if worst < _HARD_MARGIN:
         return {"status": "collision", "hit": closest_pair(sim, APPROACH_BODIES, neighbors)}
+    path, why = _climb(sim, grasp + rise, grasp, v_local, blocked)
+    if why:
+        hit = {"self": _self_pair, "target": lambda s: closest_pair(s, APPROACH_BODIES, tgt)}
+        return {"status": why, "hit": hit.get(why, lambda s: closest_pair(s, APPROACH_BODIES, neighbors))(sim)}
     if require_extract:
+        sim.set_qpos(path[-1], hold=True)
         hit = _extract_clear(sim, grasp, neighbors, ("wrist_roll",), cfg, vertical=True)
         if hit:
             hit = _extract_clear(sim, grasp, neighbors, ("wrist_roll", "wrist_flex"), cfg)
@@ -975,25 +1005,25 @@ def plan_approach(
     grasp,
     open_g: float,
     neighbors: list[str],
-    source: str | None = None,
     cfg: dict | None = None,
-    scenario: dict | None = None,
     require_extract: bool = True,
     force_roll: float | None = None,
     lock_roll: bool = False,
-    grasp_for_roll=None,
+    piece_xy=None,
     target: str | None = None,
     margin: float | None = None,
 ) -> dict:
     """First approach that touches nothing, as the joint path the arm then follows.
 
-    Candidates: wrist-roll × aperture, then the same at a few pregrasp XY
-    offsets away from occupied neighbors. Grasp XY is frozen. A candidate must
-    also clear the lift, and the drive from the current pose to its first pose.
+    Candidates: wrist roll, sideways shift, aperture. The rolls that turn the
+    piece least when the jaws close go first. With `piece_xy` the hand is
+    placed on the `target` there, at the height of `grasp`; otherwise it goes
+    to `grasp`. A candidate must also clear the lift, and the drive from the
+    current pose to its first pose.
     """
     start = sim.qpos()
-    pre0 = np.asarray(pre, dtype=float)
     grasp = np.asarray(grasp, dtype=float)
+    rise = np.asarray(pre, dtype=float) - grasp
     # Only bystanders the gripper envelope can actually reach during the
     # approach; the far side of the board is irrelevant and costs time.
     all_neighbors = list(neighbors)
@@ -1002,12 +1032,6 @@ def plan_approach(
     def restore():
         sim.set_qpos(start, hold=True)
 
-    def pre_at(dx: float, dy: float) -> list[float]:
-        return [float(pre0[0] + dx), float(pre0[1] + dy), float(pre0[2])]
-
-    occ: dict[str, str] = {}
-    if neighbors and source and cfg is not None:
-        occ = neighbor_occupancy(sim, cfg, source)
     # Aperture is a search dimension, widest first: the wide jaw is the most
     # forgiving grasp, but on a crowded board it reaches into the next square
     # along the pinch axis, so each roll is retried narrower before moving on.
@@ -1017,102 +1041,43 @@ def plan_approach(
             g = float(min(g, open_g))
             if g >= MIN_OPEN_RAD and all(abs(g - x) > 0.05 for x in grippers):
                 grippers.append(g)
-    xy_list = approach_xy_offsets(source, occ, cfg) if neighbors else [(0.0, 0.0)]
+    at = grasp if piece_xy is None else np.array([float(piece_xy[0]), float(piece_xy[1]), grasp[2]])
+    placed = target is not None and piece_xy is not None
+    sides = _SIDE_SHIFTS_M if neighbors and placed else _SIDE_SHIFTS_M[:1]
 
-    restore()
-    q = sim.qpos()
-    q["gripper"] = float(open_g)
-    sim.set_qpos(q, hold=True)
+    # The natural roll is path dependent (it is whatever the observe pose
+    # left), so the rolls are an absolute grid over the joint range, plus the
+    # rolls that keep the jaws level where the hand cannot point straight down.
     base_roll = float(start["wrist_roll"])
-    for dx, dy in xy_list:
-        if solve_ik(sim, pre_at(dx, dy)):
-            base_roll = float(sim.qpos()["wrist_roll"])
-            break
-    restore()
-    level_roll = _level_pads_roll(sim, grasp, base_roll)
-    restore()
+    if solve_ik(sim, pre):
+        base_roll = float(sim.qpos()["wrist_roll"])
 
-    # Roll is redundant for a vertical pinch, so a "free" roll drifts by up to
-    # a radian between planning and the executed pre/descend, and the pinch
-    # axis (hence the fixed-pad grasp offset) drifts with it. Always plan and
-    # execute an explicit roll; the natural one is what position IK lands on.
-    # Where the pinch cannot be vertical, the pad-leveling roll goes first.
-    # The natural roll is path dependent (it is whatever the observe pose left),
-    # so deltas around it made success depend on history. Scan an absolute
-    # grid over the joint range instead, ordered by distance from the natural
-    # roll; the pad-leveling roll goes first when the pinch cannot be vertical.
-    rolls: list[float] = []
-    lo, hi = sim.joint_limits()["wrist_roll"]
-    tilt_deg = _grasp_tilt_deg(sim, grasp, base_roll)
-    restore()
-    # Pinch tilt for a roll r is asin(sin(tilt) * sin(r - level)). When the
-    # wrist cannot point down (g/h files, rank 7: 6-30 deg) a roll picked for
-    # clearance alone tips the piece on close and it hangs crooked through
-    # the carry, so order rolls by that cost first: the leveling roll and its
-    # 180 deg flip (moving jaw on the other side) before anything else.
-    if tilt_deg >= 3.0:
-        for r in (level_roll, level_roll + np.pi, level_roll - np.pi):
-            if lo + 0.02 <= r <= hi - 0.02 and all(abs(r - x) > 0.15 for x in rolls):
-                rolls.append(float(r))
+    def ranked(rolls) -> list[tuple]:
+        """(turn of the piece, roll, side), those that hold it best first and then nearest to the natural roll."""
+        restore()
+        _grip_pose(sim, at, base_roll, open_g)
+        out = []
+        for r in rolls:
+            sim.set_qpos({"wrist_roll": float(r)}, hold=True)
+            turn = _squeeze_turn_deg(sim, target, float(at[2]))
+            out += [(turn, float(r), side) for side in sides]
+        return sorted(out, key=lambda c: ((c[0] + _SHIFT_COST_DEG_PER_M * abs(c[2])) // _SQUEEZE_STEP_DEG, abs(c[1] - base_roll)))
 
-        def _key(v: float):
-            pinch = tilt_deg * abs(np.sin(float(v) - level_roll))
-            return (round(pinch / 2.0), abs(float(v) - base_roll))
-    else:
-
-        def _key(v: float):
-            return (0, abs(float(v) - base_roll))
-
-    if all(abs(base_roll - x) > 0.15 for x in rolls):
-        rolls.append(base_roll)
-    grid = np.arange(lo + 0.05, hi - 0.05 + 1e-9, _ROLL_GRID_RAD)
-    for r in sorted(grid, key=_key):
-        r = float(r)
-        if all(abs(r - x) > 0.15 for x in rolls):
-            rolls.append(r)
-    if tilt_deg >= 3.0:
-        rolls = sorted(rolls, key=_key)
-    roll_cands: list[tuple[int, float, float]] = []
-    rank = 0
-    for roll in rolls:
-        for g in grippers:
-            roll_cands.append((rank, roll, g))
-            rank += 1
-    # Far pregrasp XY: every other grid roll.
-    offset_cands: list[tuple[int, float, float]] = []
-    for roll in rolls[::2]:
-        for g in grippers:
-            offset_cands.append((rank, roll, g))
-            rank += 1
-
-    reachable = 0
-    tried = 0
-    ordered: list[tuple[float, float, int, float, float]] = []
-    for crank, roll, gripper in roll_cands:
-        ordered.append((0.0, 0.0, crank, roll, gripper))
-    for dx, dy in xy_list:
-        if abs(dx) < 1e-9 and abs(dy) < 1e-9:
-            continue
-        for crank, roll, gripper in offset_cands:
-            ordered.append((dx, dy, crank, roll, gripper))
     if lock_roll:
-        ordered = [(0.0, 0.0, 0, base_roll if force_roll is None else force_roll, grippers[0])]
+        grips = [(0.0, base_roll if force_roll is None else force_roll, 0.0)]
+    else:
+        restore()
+        rolls = [*_level_rolls(sim, at, base_roll), base_roll]
+        lo, hi = sim.joint_limits()["wrist_roll"]
+        rolls += [r for r in np.arange(lo + 0.05, hi - 0.05 + 1e-9, _ROLL_GRID_RAD) if all(abs(r - x) > 0.05 for x in rolls)]
+        grips = ranked(rolls)
 
+    tried = reachable = 0
     hits: dict[str, dict] = {}
     near_miss: dict | None = None
-    grasp_cache: dict[float, np.ndarray] = {}
     status_count: dict[str, int] = {}
     pieces = [*all_neighbors, *([target] if target else [])]
     z_safe = board_top_z(sim, pieces) + _TRANSIT_ABOVE_M
-
-    def grasp_at(roll: float) -> np.ndarray:
-        if grasp_for_roll is None:
-            return grasp
-        key = round(float(roll), 4)
-        if key not in grasp_cache:
-            restore()
-            grasp_cache[key] = np.asarray(grasp_for_roll(roll), dtype=float)
-        return grasp_cache[key]
 
     def found(c: dict, degraded: bool = False) -> dict:
         restore()
@@ -1120,13 +1085,13 @@ def plan_approach(
             "ok": True,
             **({"degraded": True} if degraded else {}),
             "roll": float(c["roll"]),
+            "turn_deg": round(float(c["turn"]), 1),
+            "side_mm": round(c["side"] * 1000.0, 1),
             "gripper": float(c["gripper"]),
             "tried": tried,
             "reachable": reachable,
-            "rank": c["rank"],
-            "pre": c["pre"],
+            "pre": [float(v) for v in c["grasp"] + rise],
             "grasp": [float(v) for v in c["grasp"]],
-            "pre_offset_xy": [float(v) for v in c["dxdy"]],
             "statuses": status_count,
             "near": neighbors,
             "min_gap_mm": round(c["gap"] * 1000.0, 2),
@@ -1134,25 +1099,31 @@ def plan_approach(
             "drive_q": c["drive_q"],
         }
 
-    for dx, dy, crank, roll, gripper in ordered:
-        tried += 1
-        pre_i, grasp_i = pre_at(dx, dy), grasp_at(roll)
-        restore()
-        cand = _candidate_clear(
-            sim, pre_i, grasp_i, neighbors, gripper, roll, pieces, z_safe, cfg,
-            require_extract=require_extract and bool(neighbors), target=target, margin=margin,
-        )
-        cand.update(roll=roll, gripper=gripper, rank=crank, pre=pre_i, dxdy=(dx, dy))
-        status = cand["status"]
-        status_count[status] = status_count.get(status, 0) + 1
-        if status != "ik":
-            reachable += 1
-        if cand.get("hit"):
-            hits.setdefault(status, cand["hit"])
-        if status == "ok":
-            return found(cand)
-        if status == "collision" and "path_q" in cand and (near_miss is None or cand["gap"] > near_miss["gap"]):
-            near_miss = cand
+    for turn, roll, side in grips:
+        def place(z: float) -> np.ndarray | None:
+            restore()
+            return _place_hand(sim, [at[0], at[1], z], roll, open_g, target, side)
+
+        xyz = place(float(at[2])) if placed else grasp
+        for gripper in grippers[:1] if lock_roll else grippers:
+            tried += 1
+            restore()
+            cand = {"status": "ik"} if xyz is None else _candidate_clear(
+                sim, rise, xyz, neighbors, gripper, roll, pieces, z_safe, cfg,
+                require_extract=require_extract and bool(neighbors), target=target, margin=margin,
+                place=place if placed else None,
+            )
+            cand.update(roll=roll, gripper=gripper, turn=turn, side=side)
+            status = cand["status"]
+            status_count[status] = status_count.get(status, 0) + 1
+            if status != "ik":
+                reachable += 1
+            if cand.get("hit"):
+                hits.setdefault(status, cand["hit"])
+            if status == "ok":
+                return found(cand)
+            if status == "collision" and "path_q" in cand and (near_miss is None or cand["gap"] > near_miss["gap"]):
+                near_miss = cand
 
     restore()
     if near_miss is not None and not lock_roll:
@@ -1165,11 +1136,9 @@ def plan_approach(
         "gripper": float(open_g),
         "tried": tried,
         "reachable": reachable,
-        "rank": None,
         "reason": "collision" if reachable else "ik",
-        "pre": pre_at(0.0, 0.0),
-        "pre_offset_xy": [0.0, 0.0],
-        "block": next((hits[k] for k in ("extract", "collision", "drive", "self") if k in hits), None),
+        "pre": [float(v) for v in pre],
+        "block": next((hits[k] for k in ("extract", "collision", "drive", "self", "target") if k in hits), None),
         "statuses": status_count,
         "near": neighbors,
     }
