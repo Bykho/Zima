@@ -33,6 +33,7 @@ sys.path.insert(0, str(ROOT / "sim"))
 
 import evaluate_move
 import stages
+from clearance import ArmBlockedError
 from episode import discard_square, occupancy_text, play_move
 from fast import clock_scale
 from mj import DEBUG_DIR, Sim, load_config
@@ -220,7 +221,12 @@ def main() -> int:
     cfg = load_config()
     sim = open_robot(Sim(xml_path=FULL_BOARD_XML, cfg=cfg), args.wall)
     sim.quiet = True
-    seed_vertical(sim, cfg)
+    try:
+        seed_vertical(sim, cfg)
+    except ArmBlockedError as exc:
+        print(f"FAIL  arm  {exc}")
+        sim.close()
+        return 1
 
     viewer = None
     if want_view:
@@ -340,6 +346,9 @@ def main() -> int:
             else:
                 print(occupancy_text(sim, cfg))
                 print(f"game over  {final.result()}  {len(rows)} ply")
+    except ArmBlockedError as exc:
+        print(f"FAIL  arm  {exc}", flush=True)
+        code = 1
     finally:
         summary = {
             "game": args.game,

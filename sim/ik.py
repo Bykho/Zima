@@ -520,6 +520,7 @@ def move_ik(
     """Solve IK from a snapshot, then servo the joints to that configuration under physics.
 
     down=True: solve_ik_down (gripper +X world-down) instead of position IK.
+    Refused, with nothing moved, when the arm would touch itself on the way.
     """
     _no_kinematic(physics)
     start = sim.qpos()
@@ -543,6 +544,13 @@ def move_ik(
             )
         goal = sim.qpos()
         sim.set_qpos(start, hold=True)
+        if solved:
+            from clearance import drive_hit
+
+            hit = drive_hit(sim, [goal])
+            if hit is not None:
+                _store_ik_fail(sim, target_pos, extra={"check": "arm_clearance", "block": hit})
+                return False
     if not solved:
         return False
     n = _interp_n(sim, duration)
@@ -601,9 +609,13 @@ def move_lin(
     return True
 
 
-def move_qpos(sim: Sim, goal: dict[str, float], duration: float = 1.0, physics: bool = True):
-    """Servo to a known joint configuration under physics."""
+def move_qpos(sim: Sim, goal: dict[str, float], duration: float = 1.0, physics: bool = True) -> bool:
+    """Servo to a known joint configuration under physics. False, with nothing moved, if the arm would touch itself."""
+    from clearance import drive_hit
+
     _no_kinematic(physics)
+    if drive_hit(sim, [goal]) is not None:
+        return False
     start = sim.qpos()
     n = _interp_n(sim, duration)
     for i in range(n):
@@ -613,3 +625,4 @@ def move_qpos(sim: Sim, goal: dict[str, float], duration: float = 1.0, physics: 
         sim.step()
     sim.hold({**start, **goal})
     sim.step(4 if fast_enabled() else 16)
+    return True

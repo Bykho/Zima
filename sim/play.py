@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT / "sim"))
 
 import evaluate_move
 import stages
+from clearance import ArmBlockedError
 from episode import occupancy_text, play_move
 from scan import ScanCoverError
 from mj import Sim, load_config
@@ -241,7 +242,12 @@ def main() -> int:
 
     cfg = load_config()
     sim = open_robot(Sim(xml_path=FULL_BOARD_XML, cfg=cfg), args.wall)
-    seed_vertical(sim, cfg)
+    try:
+        seed_vertical(sim, cfg)
+    except ArmBlockedError as exc:
+        print(f"FAIL  arm  {exc}")
+        sim.close()
+        return 1
     start = _snapshot(sim)
 
     viewer = None
@@ -270,8 +276,8 @@ def main() -> int:
                     continue
                 try:
                     result = _run_move(sim, cfg, joined, viewer)
-                except ScanCoverError as exc:
-                    print(f"FAIL  scan  {exc}")
+                except (ScanCoverError, ArmBlockedError) as exc:
+                    print(f"FAIL  {'scan' if isinstance(exc, ScanCoverError) else 'arm'}  {exc}")
                     code = 1
                     buf = []
                     break
@@ -301,7 +307,12 @@ def main() -> int:
                     print(occupancy_text(sim, cfg))
                     continue
                 if cmd == "reset":
-                    _restore(sim, cfg, start)
+                    try:
+                        _restore(sim, cfg, start)
+                    except ArmBlockedError as exc:
+                        print(f"FAIL  arm  {exc}")
+                        code = 1
+                        continue
                     _hook_viewer(sim, viewer)
                     _sync_viewer(viewer)
                     print("reset")
@@ -312,8 +323,8 @@ def main() -> int:
                     continue
                 try:
                     result = _run_move(sim, cfg, line, viewer)
-                except ScanCoverError as exc:
-                    print(f"FAIL  scan  {exc}")
+                except (ScanCoverError, ArmBlockedError) as exc:
+                    print(f"FAIL  {'scan' if isinstance(exc, ScanCoverError) else 'arm'}  {exc}")
                     code = 1
                     continue
                 if not result["ok"]:

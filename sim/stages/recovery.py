@@ -222,7 +222,8 @@ def _move_hold(
         gq = _ik_goal(sim, wp, lock=lock, **ik_kwargs)
         if gq is None:
             return False
-        _move_q_hold(sim, gq, closed, duration=dt)
+        if not _move_q_hold(sim, gq, closed, duration=dt):
+            return False
         if require_grasp and not grasp_acquired(sim, tid):
             return False
     return True
@@ -237,7 +238,8 @@ def _js_extract(sim: Sim, tid: str, hold: dict, closed: float, surface: float) -
         nxt["shoulder_lift"] = float(np.clip(pose["shoulder_lift"] - 0.02, lo, hi))
         if abs(nxt["shoulder_lift"] - pose["shoulder_lift"]) < 1e-4:
             break
-        _move_q_hold(sim, nxt, closed, duration=0.55)
+        if not _move_q_hold(sim, nxt, closed, duration=0.55):
+            break
         pose = nxt
         qpos, _ = sim.object_pose(tid)
         board = any(h["other"] == "board" and h["force"] > 0.05 for h in sim.contacts_with(tid))
@@ -365,7 +367,8 @@ def _recover_descend(
             qroll = sim.qpos()
             qroll["wrist_roll"] = float(roll)
             qroll["gripper"] = rec_open
-            move_qpos(sim, qroll, duration=0.30, physics=True)
+            if not move_qpos(sim, qroll, duration=0.30, physics=True):
+                break
             out["scoop"] = {
                 "axis": [round(float(v), 3) for v in axis],
                 "roll": round(float(roll), 3),
@@ -445,7 +448,9 @@ def recover_to_nest(sim: Sim, cfg: dict, tid: str) -> dict:
     qroll = sim.qpos()
     qroll["wrist_roll"] = float(roll)
     qroll["gripper"] = rec_open
-    move_qpos(sim, qroll, duration=0.35, physics=True)
+    if not move_qpos(sim, qroll, duration=0.35, physics=True):
+        out["reason"] = "RECOVER_ARM_CLEARANCE"
+        return out
     lock_r = ("wrist_roll",)
     axis = _recover_descend(sim, cfg, pinch, stem, axis, rec_open, lock_r, out)
     if axis is None:
@@ -473,9 +478,9 @@ def recover_to_nest(sim: Sim, cfg: dict, tid: str) -> dict:
         qroll = sim.qpos()
         qroll["wrist_roll"] = float(roll)
         qroll["gripper"] = rec_open
-        move_qpos(sim, qroll, duration=0.30, physics=True)
-        base_out = {}
-        axis2 = _recover_descend(sim, cfg, pinch, stem, axis, rec_open, lock_r, base_out)
+        axis2 = None
+        if move_qpos(sim, qroll, duration=0.30, physics=True):
+            axis2 = _recover_descend(sim, cfg, pinch, stem, axis, rec_open, lock_r, {})
         if axis2 is not None:
             axis = axis2
             scoop_q = {n: sim.qpos()[n] for n in ARM_JOINTS}

@@ -41,13 +41,19 @@ from ik import (
 from mj import ARM_JOINTS, DEBUG_DIR, Sim, load_config, probing
 from clearance import (
     APPROACH_BODIES,
+    ArmBlockedError,
     CAMERA_BODIES,
+    SELF_MARGIN,
     _WORKSPACE_R_M,
     _arm_base_xy,
     board_top_z,
+    check_base_clear,
     closest_pair,
+    drive_hit,
     neighbor_approach_gap,
     obstacle_bodies,
+    plan_drive,
+    self_gap,
 )
 from perception import estimate_target_pose, observe_piece
 from piece_fit import fit_upright_xy, piece_shape
@@ -208,7 +214,11 @@ _CLEAR_GAP = 0.004
 
 
 def seed_vertical(sim: Sim, cfg: dict):
-    """Return to the vertical seed under physics: rise over the pieces, transit, fold at the seed."""
+    """Return to the vertical seed under physics: rise over the pieces, transit, fold at the seed.
+
+    Raises ArmBlockedError, with the arm stopped, if something is in the way.
+    """
+    check_base_clear(sim)
     seed = _vertical_seed(cfg)
     cur = sim.qpos()
     err = max(abs(cur.get(k, 0.0) - float(seed.get(k, 0.0))) for k in seed)
@@ -253,9 +263,10 @@ def _chain_ik_ok(
     margin: float = _CLEAR_GAP,
     ori_weight: float = 0.0,
 ) -> bool:
-    """True if every waypoint solves from the previous and clears board pieces."""
+    """True if every waypoint solves from the previous and clears board pieces and the arm itself."""
     snap = sim.qpos()
     skip = set(skip or ())
+    arm_floor = min(SELF_MARGIN, self_gap(sim)) - 5e-4
     try:
         for wp in wps:
             if not solve_ik(sim, wp, lock_joints=lock_joints, ori_weight=ori_weight):
@@ -266,6 +277,9 @@ def _chain_ik_ok(
                 if pieces and neighbor_approach_gap(sim, pieces) < margin:
                     sim._last_chain_fail = {"check": "clearance", "target": [float(wp[0]), float(wp[1]), float(wp[2])]}
                     return False
+            if self_gap(sim) < arm_floor:
+                sim._last_chain_fail = {"check": "arm_clearance", "target": [float(wp[0]), float(wp[1]), float(wp[2])]}
+                return False
         return True
     finally:
         sim.set_qpos(snap, hold=True)
@@ -398,8 +412,18 @@ def _clear_to_seed(sim: Sim, cfg: dict, seed: dict):
     _safe_lin(sim, park, cfg, lock, obstacles=obstacles, duration=0.55)
     # High transit is over the pieces; the last fold is local at the seed XY
     # so the gripper points down again without sweeping rank 1.
-    move_qpos(sim, seed, duration=0.4, physics=True)
-    sim.hold(seed)
+    path = plan_drive(sim, seed, [*obstacles, "board"], z_safe)
+    hit = sim._drive_hit if path is None else None
+    for q in path or []:
+        if not move_qpos(sim, q, duration=0.4, physics=True):
+            hit = drive_hit(sim, [q]) or {}
+            break
+    if hit is not None:
+        why = "no way home: the arm would touch itself"
+        if hit:
+            why = f"no way home: {hit['robot']} would come within {hit['clearance_mm']} mm of {hit['body']}"
+        log_state(sim, "fail_home", extra={"check": why})
+        raise ArmBlockedError(why)
 
 
 def _reset_ik_seed(sim: Sim, cfg: dict, keep: dict | None = None):
@@ -911,8 +935,13 @@ def _place_correction(sim: Sim, cfg: dict, sc: dict, failed: dict, tid: str, sur
     return Retry(nxt, {"place_corrections": done + 1, "first_place_off_mm": nxt["_first_place_off_mm"]})
 
 
-def _move_q_hold(sim: Sim, goal_arm: dict, closed: float, duration: float = 0.6) -> None:
-    """Joint-space move that keeps commanding the goal pose (not the sagged qpos)."""
+def _move_q_hold(sim: Sim, goal_arm: dict, closed: float, duration: float = 0.6) -> bool:
+    """Joint-space move that keeps commanding the goal pose (not the sagged qpos).
+
+    False, with nothing moved, if the arm would touch itself.
+    """
+    if drive_hit(sim, [{j: goal_arm[j] for j in ARM_JOINTS}]) is not None:
+        return False
     start = {n: sim.qpos()[n] for n in ARM_JOINTS}
     n = max(24, int(float(duration) / sim.dt))
     for i in range(n):
@@ -924,6 +953,7 @@ def _move_q_hold(sim: Sim, goal_arm: dict, closed: float, duration: float = 0.6)
         sim.step()
     sim.hold({**{j: goal_arm[j] for j in ARM_JOINTS}, "gripper": float(closed)})
     sim.step(8)
+    return True
 
 
 def _js_raise_ee(sim: Sim, z_min: float = 0.10) -> bool:
@@ -944,7 +974,8 @@ def _js_raise_ee(sim: Sim, z_min: float = 0.10) -> bool:
             nxt["shoulder_lift"] = sl
         if all(abs(nxt[n] - pose[n]) < 1e-4 for n in ARM_JOINTS):
             break
-        _move_q_hold(sim, nxt, g, duration=0.28)
+        if not _move_q_hold(sim, nxt, g, duration=0.28):
+            break
         pose = nxt
     return True
 
@@ -1153,6 +1184,7 @@ def _observe_roll_samples(sim: Sim) -> list[float]:
     return [float(v) for v in np.linspace(float(lo), float(hi), n)]
 
 
+@probing
 def _observe_aim_q(sim: Sim, hover, target) -> dict | None:
     """Joint pose at `hover` whose wrist camera sees `target`. Restores qpos."""
     snap = sim.qpos()
@@ -1174,7 +1206,10 @@ def _observe_aim_q(sim: Sim, hover, target) -> dict | None:
                 continue
             if wrist_sees_point(sim, target):
                 now = sim.qpos()
-                return {n: float(now[n]) for n in (*ARM_JOINTS, "gripper")}
+                aim = {n: float(now[n]) for n in (*ARM_JOINTS, "gripper")}
+                sim.set_qpos(snap, hold=True)
+                if drive_hit(sim, [aim]) is None:
+                    return aim
         return None
     finally:
         sim.set_qpos(snap, hold=True)
@@ -1200,14 +1235,14 @@ def _aim_observe(sim: Sim, hover, target) -> bool:
     snap = sim.qpos()
     cur = float(snap["wrist_roll"])
     for roll in sorted(_observe_roll_samples(sim), key=lambda r: abs(r - cur)):
-        q = dict(snap)
-        q["wrist_roll"] = float(roll)
-        sim.set_qpos(q, hold=True)
-        ok = bool(solve_ik(sim, hover, lock_joints=("wrist_roll",)))
-        pos, _ = sim.site_pose(EE_SITE)
-        planned = {n: float(sim.qpos()[n]) for n in (*ARM_JOINTS, "gripper")}
-        sees = bool(ok and float(np.linalg.norm(pos - np.asarray(hover))) <= 0.0075 and wrist_sees_point(sim, target))
-        sim.set_qpos(snap, hold=True)
+        with sim.probe():
+            sim.set_qpos({**snap, "wrist_roll": float(roll)}, hold=True)
+            ok = bool(solve_ik(sim, hover, lock_joints=("wrist_roll",)))
+            pos, _ = sim.site_pose(EE_SITE)
+            planned = {n: float(sim.qpos()[n]) for n in (*ARM_JOINTS, "gripper")}
+            sees = bool(ok and float(np.linalg.norm(pos - np.asarray(hover))) <= 0.0075 and wrist_sees_point(sim, target))
+            sim.set_qpos(snap, hold=True)
+            sees = sees and drive_hit(sim, [planned]) is None
         if not sees:
             continue
         move_qpos(sim, planned, duration=0.35, physics=True)
@@ -1289,7 +1324,11 @@ def _reach_observe(sim: Sim, cfg: dict, target_xyz, tid: str) -> list[float] | N
     hit = _attempt(0.8)
     if hit is not None:
         return hit
-    seed_vertical(sim, cfg)
+    try:
+        seed_vertical(sim, cfg)
+    except ArmBlockedError as exc:
+        sim._last_look_fail = {"check": str(exc), "target": list(target_xyz)}
+        return None
     report = {}
     looks = find_observe_poses(sim, cfg, target_xyz, report=report)
     hit = _try(looks, 0.9)
@@ -1770,8 +1809,6 @@ def execute_move(sim: Sim, cfg: dict, spawn_xy=None, scenario: dict | None = Non
         base = square_to_world(source, cfg, z=surface)
         spawn = [base[0] + offset_xy[0], base[1] + offset_xy[1], base[2]]
     result["spawn_xyz"] = _xyz(spawn)
-    if sc.get("seed_home", sc.get("reset_board", True)):
-        seed_vertical(sim, cfg)
     m = Move(sim, cfg, sc, result)
     for k, v in dict(p=p, tid=tid, source=source, dest=dest, use_vision=use_vision, geom=geom, surface=surface,
                      open_g=open_g, release_open=release_open, closed_g=closed_g, pre_z=pre_z, grasp_z=grasp_z,
@@ -1795,6 +1832,13 @@ def execute_move(sim: Sim, cfg: dict, spawn_xy=None, scenario: dict | None = Non
             again["grasp_retry_log"] = nxt.retry_log + list(again.get("grasp_retry_log") or [])
         return again
 
+    if sc.get("seed_home", sc.get("reset_board", True)):
+        try:
+            seed_vertical(sim, cfg)
+        except ArmBlockedError as exc:
+            result["failure_reason"] = "ARM_BLOCKED"
+            result["failure_check"] = str(exc)
+            return _end(Fail("home", result["failure_reason"]))
     P["retreat"].unhook(m)
     _collateral_snapshot()
 

@@ -367,12 +367,13 @@ def test_open_jaw_on_board_is_no_grip():
     )
 
 
-def test_column_descend_tracks_xy():
-    """The live descend: `_descend_column` plans a plumb chain straight down; following it holds XY."""
+def test_planned_descend_tracks_xy():
+    """The live approach: `plan_approach` plans the drive and the path down; following them holds XY."""
     import numpy as np
-    from ik import EE_SITE, move_ik
+    from clearance import plan_approach
+    from ik import EE_SITE
     from pickup import seed_vertical
-    from stages.approach import _descend_column, _follow_q_path
+    from stages.approach import _follow_drive, _follow_q_path
 
     cfg = load_config()
     sim = Sim(cfg=cfg)
@@ -380,8 +381,8 @@ def test_column_descend_tracks_xy():
     xy = square_to_world("d4", cfg)
     high = [xy[0], xy[1], 0.08]
     low = [xy[0], xy[1], 0.03]
-    ok_ik = move_ik(sim, high, duration=1.0, physics=True, down=True)
-    down = _descend_column(sim, low, ())
+    plan = plan_approach(sim, high, low, float(sim.qpos()["gripper"]), [], cfg=cfg)
+    ok_drive = plan["ok"] and _follow_drive(sim, plan["drive_q"])
     drift = [0.0]
     z0 = [None]
     prev = sim.on_step
@@ -396,15 +397,15 @@ def test_column_descend_tracks_xy():
             drift[0] = max(drift[0], float(np.hypot(ee[0] - xy[0], ee[1] - xy[1])))
 
     sim.on_step = _hook
-    ok_move = down is not None and _follow_q_path(sim, down, 1.2)
+    ok_move = ok_drive and _follow_q_path(sim, plan["path_q"], 1.2)
     ee, _ = sim.site_pose(EE_SITE)
     z_err = abs(float(ee[2]) - low[2])
     sim.close()
-    ok = bool(ok_ik) and bool(ok_move) and drift[0] < 0.006 and z_err < 0.015
+    ok = bool(ok_move) and drift[0] < 0.006 and z_err < 0.015
     return check(
-        "column descend holds XY",
+        "planned descend holds XY",
         ok,
-        f"planned={down is not None} xy_drift={drift[0]*1000:.1f}mm z_err={z_err*1000:.1f}mm",
+        f"planned={plan['ok']} drive={ok_drive} xy_drift={drift[0]*1000:.1f}mm z_err={z_err*1000:.1f}mm",
     )
 
 
@@ -699,7 +700,7 @@ def main():
         test_cart_speed_near_far(),
         test_reachable_approach_near_base(),
         test_open_jaw_on_board_is_no_grip(),
-        test_column_descend_tracks_xy(),
+        test_planned_descend_tracks_xy(),
         test_world_is_physics_only(),
     ]
     if not quick:

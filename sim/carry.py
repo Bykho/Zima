@@ -4,8 +4,9 @@ A pinched piece hangs at whatever angle the gripper holds it. On this arm
 the pan joint spins everything about world Z, so a piece that was upright
 at the close stays upright if the gripper-frame vector that pointed up at
 the close keeps pointing up. That is one 2-DOF task (plus position) the
-four non-roll joints can hold anywhere a solution exists; roll stays locked
-so the jaws never spin about the piece.
+four non-roll joints can hold anywhere a solution exists. The wrist rolls only
+when the caller asks for it, spread over one segment; the piece then yaws with
+the jaws and stays upright.
 
 The wrist flex stops short of plumb at transit height over mid-board, so
 only the ends are strict: the last PLUMB_END_M down keeps the piece within
@@ -15,7 +16,7 @@ AIRBORNE_TILT_DEG, which a firm pinch carries safely.
 
 Every segment is planned in full before the arm moves: a waypoint every
 PLUMB_STEP_M, each solved from the previous one, rejected on tilt, a joint
-jump, or a robot link too close to a board piece. A plan that fails costs
+jump, or a robot link too close to a board piece or to the arm. A plan that fails costs
 no motion, so the caller can fall back.
 """
 
@@ -23,7 +24,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from clearance import neighbor_approach_gap
+from clearance import SELF_MARGIN, _self_pair, neighbor_approach_gap, self_gap
 from ik import ARM_JOINTS, EE_SITE, solve_ik_down
 from mj import probing
 from robot import PAD_GEOMS
@@ -34,6 +35,7 @@ LIFT_TILT_DEG = 10.0
 AIRBORNE_TILT_DEG = 35.0
 PLUMB_END_M = 0.03
 PLUMB_STEP_M = 0.008
+PLUMB_ROLL_STEP_RAD = 0.1
 PLUMB_JOINT_STEP_RAD = 0.2  # larger jump between neighbouring waypoints = IK branch switch
 PLUMB_BISECT_DEPTH = 3  # halve a jumping step down to 1 mm before calling it a switch
 PLUMB_POS_TOL_M = 0.003
@@ -88,19 +90,19 @@ def ee_for_piece(sim, piece_xyz, v_local, p_local) -> np.ndarray | None:
         sim.set_qpos({n: snap[n] for n in ARM_JOINTS}, hold=True)
 
 
-def _wps(a, b) -> list[np.ndarray]:
+def _wps(a, b, turn: float = 0.0) -> list[np.ndarray]:
     a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
-    n = max(1, int(np.ceil(np.linalg.norm(b - a) / PLUMB_STEP_M)))
+    n = max(1, int(np.ceil(np.linalg.norm(b - a) / PLUMB_STEP_M)), int(np.ceil(abs(turn) / PLUMB_ROLL_STEP_RAD)))
     return [a + (b - a) * ((i + 1) / n) for i in range(n)]
 
 
-def _bridge(sim, a, b, prev: dict, v_local, tilt_max: float, where: dict, depth: int) -> list[dict] | None:
-    """Joint states from `prev` (at EE `a`) to EE `b`, halving the step while a joint jumps.
+def _bridge(sim, a, b, prev: dict, roll: float, v_local, tilt_max: float, where: dict, depth: int) -> list[dict] | None:
+    """Joint states from `prev` (at EE `a`) to EE `b` at wrist roll `roll`, halving the step while a joint jumps.
 
     A steep but continuous stretch shrinks when halved; an IK branch flip
     does not, and is refused once the step is down to PLUMB_STEP_M / 2**depth.
     """
-    sim.set_qpos(prev, hold=True)
+    sim.set_qpos({**prev, "wrist_roll": roll}, hold=True)
     if not solve_plumb(sim, b, v_local, tilt_max):
         gpos, _ = sim.site_pose(EE_SITE)
         sim.plumb_fail = {**where, "why": "ik", "tilt": round(_tilt_deg(sim, v_local), 1),
@@ -115,21 +117,23 @@ def _bridge(sim, a, b, prev: dict, v_local, tilt_max: float, where: dict, depth:
         sim.plumb_fail = {**where, "why": "jump", "rad": round(jump, 2)}
         return None
     mid = 0.5 * (np.asarray(a, dtype=float) + np.asarray(b, dtype=float))
-    first = _bridge(sim, a, mid, prev, v_local, tilt_max, where, depth - 1)
+    first = _bridge(sim, a, mid, prev, 0.5 * (prev["wrist_roll"] + roll), v_local, tilt_max, where, depth - 1)
     if first is None:
         return None
-    second = _bridge(sim, mid, b, first[-1], v_local, tilt_max, where, depth - 1)
+    second = _bridge(sim, mid, b, first[-1], roll, v_local, tilt_max, where, depth - 1)
     return None if second is None else first + second
 
 
 @probing
-def plan(sim, points, v_local, avoid: list[str], gap: float = PLUMB_GAP_M) -> list[dict] | None:
+def plan(sim, points, v_local, avoid: list[str], gap: float = PLUMB_GAP_M, roll: float | None = None) -> list[dict] | None:
     """Joint chain along straight EE segments through `points`, or None. Restores qpos.
 
     `points` are (xyz, tilt_max) pairs; tilt_max applies along the segment ending there.
+    The wrist turns to `roll`, if given, evenly along the last segment.
     A waypoint closer than `gap` to an avoided piece is refused only if it is
     closer than the one before: starting tight (jaws beside a neighbour at
-    release) is fine as long as the path leaves.
+    release) is fine as long as the path leaves. The same goes for the arm
+    against itself, camera included.
     """
     snap = sim.qpos()
     try:
@@ -138,11 +142,15 @@ def plan(sim, points, v_local, avoid: list[str], gap: float = PLUMB_GAP_M) -> li
         start, _ = sim.site_pose(EE_SITE)
         a = np.asarray(start, dtype=float)
         last_gap = neighbor_approach_gap(sim, avoid) if avoid else 1.0
+        arm_floor = min(SELF_MARGIN, self_gap(sim)) - 5e-4
         for seg, (b, tilt_max) in enumerate(points):
             here = a
-            for k, wp in enumerate(_wps(a, b)):
+            roll0 = prev["wrist_roll"]
+            turn = float(roll) - roll0 if roll is not None and seg == len(points) - 1 else 0.0
+            wps = _wps(a, b, turn)
+            for k, wp in enumerate(wps):
                 where = {"seg": seg, "wp": k, "z": round(float(wp[2]), 3)}
-                steps = _bridge(sim, here, wp, prev, v_local, tilt_max, where, PLUMB_BISECT_DEPTH)
+                steps = _bridge(sim, here, wp, prev, roll0 + turn * (k + 1) / len(wps), v_local, tilt_max, where, PLUMB_BISECT_DEPTH)
                 if steps is None:
                     return None
                 for q in steps:
@@ -152,12 +160,27 @@ def plan(sim, points, v_local, avoid: list[str], gap: float = PLUMB_GAP_M) -> li
                         sim.plumb_fail = {**where, "why": "gap", "mm": round(g * 1000, 1)}
                         return None
                     last_gap = g
+                    if self_gap(sim) < arm_floor:
+                        sim.plumb_fail = {**where, "why": "arm", "hit": _self_pair(sim)}
+                        return None
                 chain.extend(steps)
                 prev, here = chain[-1], wp
             a = np.asarray(b, dtype=float)
         return chain
     finally:
         sim.set_qpos({n: snap[n] for n in ARM_JOINTS}, hold=True)
+
+
+@probing
+def max_lean_deg(sim, chain: list[dict], v_local) -> float:
+    """Largest angle between the held piece and upright along the chain. Restores qpos."""
+    snap = sim.qpos()
+    lean = 0.0
+    for q in chain:
+        sim.set_qpos(q, hold=True)
+        lean = max(lean, _tilt_deg(sim, v_local))
+    sim.set_qpos({n: snap[n] for n in ARM_JOINTS}, hold=True)
+    return lean
 
 
 def _pad_xyz(sim, geom: str) -> np.ndarray:
@@ -192,7 +215,7 @@ RETREAT_TRIES = 3
 def retreat(sim, avoid: list[str], z_up: float, jaw_clear_m: float, touching=None) -> list[dict] | None:
     """After release: back the fixed pad off, straight up at the release
     orientation until the jaws clear the piece top (`jaw_clear_m`), then up
-    to z_up leaning freely.
+    to z_up leaning freely, if the arm can go that high here.
 
     Rising with the fixed pad still on the piece drags it over. A
     locked-wrist rise re-pitches the gripper as shoulder and elbow move,
@@ -207,10 +230,9 @@ def retreat(sim, avoid: list[str], z_up: float, jaw_clear_m: float, touching=Non
     for _ in range(RETREAT_TRIES):
         gpos, _ = sim.site_pose(EE_SITE)
         x, y, z = (float(v) for v in np.asarray(gpos, dtype=float) + pad_backoff(sim))
-        points = [([x, y, z], LIFT_TILT_DEG), ([x, y, max(z, z_clear)], LIFT_TILT_DEG)]
-        if z_up > z_clear:
-            points.append(([x, y, float(z_up)], AIRBORNE_TILT_DEG))
-        chain = plan(sim, points, v_local, avoid, gap=0.002)
+        off = [([x, y, z], LIFT_TILT_DEG), ([x, y, max(z, z_clear)], LIFT_TILT_DEG)]
+        high = [([x, y, float(z_up)], AIRBORNE_TILT_DEG)] if z_up > z_clear else []
+        chain = plan(sim, off + high, v_local, avoid, gap=0.002) or plan(sim, off, v_local, avoid, gap=0.002)
         if chain is None:
             return None
         sim._last_abort = None
