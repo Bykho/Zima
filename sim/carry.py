@@ -41,6 +41,7 @@ PLUMB_JOINT_STEP_RAD = 0.2  # larger jump between neighbouring waypoints = IK br
 PLUMB_BISECT_DEPTH = 3  # halve a jumping step down to 1 mm before calling it a switch
 PLUMB_POS_TOL_M = 0.003
 PLUMB_GAP_M = 0.004
+PLUMB_LOWER_GAP_M = 0.002
 PLUMB_LOCK = ("wrist_roll",)
 PLUMB_SPEED_MPS = 0.12
 PLUMB_LOWER_SPEED_MPS = 0.05

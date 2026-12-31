@@ -1023,10 +1023,10 @@ def _retry_policy(sim: Sim, cfg: dict, sc: dict, failed: dict, tid: str, surface
                 return again
         if _perceiving(sim) and tid not in sim.known:
             stages.resolve(cfg)["board_observe"].scan(sim, cfg, full=True)
-            if tid not in sim.known:
-                failed["failure_reason"] = "PIECE_LOST"
-                failed["failure_stage"] = "place"
-                return None
+    if _perceiving(sim) and tid not in sim.known:
+        failed["failure_reason"] = "PIECE_LOST"
+        failed["failure_stage"] = after
+        return None
     return stages.resolve(cfg)["recovery"].recover(sim, cfg, sc, failed, tid, surface)
 
 
