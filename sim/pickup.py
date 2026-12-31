@@ -1415,6 +1415,7 @@ def locate_queen(sim: Sim, cfg: dict, result: dict, square: str) -> np.ndarray |
                 fit = fit_upright_xy(obs, cfg, piece_shape(sim, tid), est[:2])
                 if fit is not None:
                     est = np.array([*fit["xy"], surface], dtype=np.float64)
+                    quat = yaw_quat(np.degrees(fit["yaw"]))
                     # Upright is assumed, not measured, when the hand is in the way.
                     result["shape_fitted"] = seen is not None and not hidden
         sim.believe(tid, [float(est[0]), float(est[1]), surface], quat)
@@ -1458,11 +1459,11 @@ def _verify_piece(sim, cfg: dict, tid: str, square: str) -> dict:
         upright = queen_upright(quat)
     else:
         upright = seen["top_h"] > VERIFY_UPRIGHT_FRAC * height
+        quat = (1.0, 0.0, 0.0, 0.0) if upright else (0.7071068, 0.7071068, 0.0, 0.0)
         if upright:
             fit = fit_upright_xy(obs, cfg, piece_shape(sim, tid), seen["xy"])
             if fit is not None:
-                xy, fitted = fit["xy"], True
-        quat = (1.0, 0.0, 0.0, 0.0) if upright else (0.7071068, 0.7071068, 0.0, 0.0)
+                xy, fitted, quat = fit["xy"], True, yaw_quat(np.degrees(fit["yaw"]))
     sim.believe(tid, [xy[0], xy[1], surface], quat)
     return {
         "looked": True,

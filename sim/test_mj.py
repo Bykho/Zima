@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "sim"))
 
+import diag
 from ik import pose_reaches, reachable_approaches, solve_ik
 from mj import DEBUG_DIR, JOINT_NAMES, Sim, load_config
 from squares import square_to_world
@@ -151,7 +152,7 @@ def test_wrist_localize():
 
 
 def test_look_fits_piece_shape():
-    """Post-release look on the real wall: an off-centre knight is located at its base, not its centroid."""
+    """Post-release look on the real wall: an off-centre knight is located at its base, whichever way it is turned."""
     import numpy as np
     import pickup
     from robot import open_robot
@@ -164,20 +165,25 @@ def test_look_fits_piece_shape():
         if n != "knight":
             world.place_object(n, HIDE_XYZ)
     c = square_to_world("f3", cfg, z=surface)
-    world.place_object("knight", [c[0] - 0.008, c[1] + 0.006, c[2]])
-    world.step(60)
     sim = open_robot(world, "real")
     sim.quiet = True
     sim.target_id = "knight"
-    pickup.seed_vertical(sim, cfg)
-    look = pickup.verify_piece(sim, cfg, "knight", "f3")
-    truth = world.object_pose("knight")[0]
+    errs = {}
+    for yaw in (0, 40, 140, 230, 320):
+        with world.scene_setup():
+            world.place_object("knight", [c[0] - 0.008, c[1] + 0.006, c[2]], pickup.yaw_quat(yaw))
+        world.step(60)
+        pickup.seed_vertical(sim, cfg)
+        look = pickup.verify_piece(sim, cfg, "knight", "f3")
+        truth = world.object_pose("knight")[0]
+        if not look.get("fitted"):
+            errs[yaw] = float("inf")
+            continue
+        errs[yaw] = float(np.hypot(look["xy"][0] - truth[0], look["xy"][1] - truth[1])) * 1000
     sim.close()
     world.close()
-    if not look.get("seen"):
-        return check("look fits piece shape", False, "not seen")
-    err = float(np.hypot(look["xy"][0] - truth[0], look["xy"][1] - truth[1]))
-    return check("look fits piece shape", bool(look.get("fitted")) and err < 0.0005, f"xy_err={err*1000:.2f}mm fitted={look.get('fitted')}")
+    detail = " ".join(f"{yaw}deg={err:.2f}mm" for yaw, err in errs.items())
+    return check("look fits piece shape", max(errs.values()) < 0.5, f"xy_err {detail}")
 
 
 def test_unstack_policy():
@@ -417,13 +423,6 @@ def test_planned_descend_tracks_xy():
     )
 
 
-def _raised_arm(x: float, y: float) -> Sim:
-    """An arm on a 60 mm riser, where a fast swing brings the hand close to the shoulder."""
-    cfg = load_config()
-    cfg["sim"]["arm_base_position"] = [x, y, 0.0624]
-    return Sim(cfg=cfg)
-
-
 _ARM = {"base", "shoulder", "upper_arm", "lower_arm", "wrist", "gripper", "moving_jaw_so101_v1", "camera_mount"}
 
 
@@ -448,10 +447,12 @@ def _watch_arm(sim) -> dict:
 
 
 def test_fast_carry_stays_on_path():
-    """One leg of the a2a4 carry: 46 deg of lift and 25 of elbow, asked for in 0.08 s."""
+    """46 deg of lift and 25 of elbow asked for in 0.08 s, with the arm 60 mm up, where lag brings the hand into the shoulder."""
     from ik import move_ik
 
-    sim = _raised_arm(0.078, 0.045)
+    cfg = load_config()
+    cfg["sim"]["arm_base_position"] = [0.078, 0.045, 0.0624]
+    sim = Sim(cfg=cfg)
     sim.pose_arm_for_setup({"shoulder_pan": 0.3455, "shoulder_lift": 0.2286, "elbow_flex": 0.6185,
                             "wrist_flex": 1.458, "wrist_roll": -1.4062, "gripper": -0.0708})
     sim.step(20)
@@ -470,7 +471,7 @@ def test_blocked_scan_drive_goes_round():
     from clearance import drive_hit, plan_drive
     from ik import move_qpos
 
-    sim = _raised_arm(0.08, 0.047)
+    sim = Sim()
     sim.pose_arm_for_setup({"shoulder_pan": -1.281, "shoulder_lift": -0.575, "elbow_flex": 0.688,
                             "wrist_flex": 1.487, "wrist_roll": -2.05, "gripper": 0.0})
     goal = {"shoulder_pan": -0.407, "shoulder_lift": -0.934, "elbow_flex": 0.704,
@@ -492,9 +493,9 @@ def test_leaning_grip_clears_board():
     """The hand leans 28 deg at h2, so at this roll one jaw corner hangs lower than the grip point."""
     from clearance import JAW_BODIES, closest_pair, plan_approach
 
-    sim = _raised_arm(0.08, 0.045)
+    sim = Sim()
     xy = square_to_world("h2", load_config())
-    plan = plan_approach(sim, [xy[0], xy[1], 0.12], [xy[0], xy[1], 0.03], 0.2, [], force_roll=-0.59, lock_roll=True)
+    plan = plan_approach(sim, [xy[0], xy[1], 0.10], [xy[0], xy[1], 0.03], 0.2, [], force_roll=-0.59, lock_roll=True)
     gap = None
     if plan["ok"]:
         sim.set_qpos(plan["path_q"][-1])
@@ -610,6 +611,54 @@ def test_place_b5_no_collateral():
         f"ok={out.get('success')} reason={out.get('failure_reason')} "
         f"err={err:.1f}mm c6={c6_mm:.1f}mm coll={coll} "
         f"standoff={out.get('transport_standoff')}",
+    )
+
+
+def test_hand_goes_down_beside_piece():
+    """g1f3 from the start position: the open hand comes down beside the knight, with f2 left where it stands."""
+    import numpy as np
+    from episode import play_move
+    from pickup import FULL_BOARD_XML, seed_vertical
+
+    cfg = load_config()
+    sim = Sim(xml_path=FULL_BOARD_XML, cfg=cfg)
+    sim.quiet = True
+    seed_vertical(sim, cfg)
+    sim.step(10)
+    start = {n: sim.object_pose(n)[0].copy() for n in ("knight_g1", "pawn_f2")}
+    touched, phase = {}, [""]
+    step = sim.on_step
+
+    def on_step():
+        if step:
+            step()
+        if phase[0] == "003_pregrasp":
+            for c in sim.contacts_with("knight_g1"):
+                if c["other"] in ("gripper", "moving_jaw_so101_v1"):
+                    touched[c["other"]] = min(touched.get(c["other"], 0.0), c["dist"] * 1000)
+
+    def moved(body) -> float:
+        return float(np.linalg.norm(sim.object_pose(body)[0] - start[body])) * 1000
+
+    at_grip = []
+
+    def on_phase(kind, _sim, name, _data):
+        if kind != "phase" or at_grip:
+            return
+        phase[0] = name
+        if name == "004_descend":
+            at_grip.extend([moved("knight_g1"), moved("pawn_f2")])
+
+    sim.on_step = on_step
+    with diag.subscribe(on_phase):
+        out = play_move(sim, cfg, "g1 f3")
+    sim.close()
+    knight, pawn = at_grip or [float("inf")] * 2
+    return check(
+        "hand goes down beside the piece",
+        bool(out.get("success")) and not touched and knight < 0.1 and pawn < 0.1,
+        f"touched on the way down (mm): { {b: round(d, 2) for b, d in touched.items()} }, knight moved {knight:.2f}mm, f2 moved {pawn:.2f}mm; "
+        f"ok={out.get('success')} reason={out.get('failure_reason')}",
     )
 
 
@@ -829,6 +878,7 @@ def main():
         results.append(test_look_fits_piece_shape())
         results.append(test_nest_stands_fallen())
         results.append(test_place_b5_no_collateral())
+        results.append(test_hand_goes_down_beside_piece())
         results.append(test_nxb5_capture())
         results.append(test_bxb5_capture())
         results.append(test_cxb5_capture())

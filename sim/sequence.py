@@ -74,7 +74,7 @@ def probe_approach(
     grasp = [float(xyz[0] + dx), float(xyz[1] + dy), surface + grasp_z]
     clutter = [n for n in obstacle_bodies(sim, skip={tid}) if n != "board"]
     plan = stages.resolve(cfg)["approach"].plan(
-        sim, pre, grasp, open_g, clutter, source=source, cfg=cfg, scenario=scenario,
+        sim, pre, grasp, open_g, clutter, cfg=cfg, piece_xy=xyz[:2],
         require_extract=require_extract, force_roll=force_roll, lock_roll=lock_roll,
         target=tid,
     )
