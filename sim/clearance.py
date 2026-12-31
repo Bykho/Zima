@@ -894,6 +894,12 @@ def _close_sweep_gap(sim, open_g: float, neighbors: list[str], tgt: list[str]) -
     return float(worst)
 
 
+def _jaws_over_board(sim, q: dict) -> float:
+    """Gap between the jaws and the board at joints `q`. Leaves the arm there."""
+    sim.set_qpos(q, hold=True)
+    return _min_gap(sim, JAW_BODIES, ["board"])
+
+
 @probing
 def _candidate_clear(
     sim,
@@ -915,15 +921,23 @@ def _candidate_clear(
     path_q goes from pre down to the grasp and drive_q from the current pose to
     its first pose. Both are what the arm then follows. Every pose keeps `margin`
     from every bystander and SELF_MARGIN between arm links, and the jaws do not
-    land on the target on the way down (they close on it afterwards). 'collision'
+    land on the target on the way down (they close on it afterwards) or reach
+    the board: "grasp" is the grip after raising it for that. 'collision'
     still returns its paths, for the near-miss fallback.
     """
     margin = approach_margin_m(cfg) if margin is None else float(margin)
     start = {**sim.qpos(), "gripper": float(gripper)}
     tgt = [target] if target else []
     path = _climb(sim, pre, grasp, roll, gripper)
+    dip = 0.0 if path is None else SELF_MARGIN - _jaws_over_board(sim, path[-1])
+    if dip > 0.0:
+        # A leaning hand holds one jaw corner lower than the other: grip that much higher.
+        grasp = np.asarray(grasp, dtype=float) + [0.0, 0.0, dip]
+        path = _climb(sim, pre, grasp, roll, gripper)
     if path is None:
         return {"status": "ik"}
+    if _jaws_over_board(sim, path[-1]) < _HARD_MARGIN:
+        return {"status": "collision", "hit": closest_pair(sim, JAW_BODIES, ["board"])}
     worst = 1.0
     for q in path:
         sim.set_qpos(q, hold=True)
@@ -951,7 +965,7 @@ def _candidate_clear(
     drive = plan_drive(sim, path[0], pieces, z_safe, above)
     if drive is None:
         return {"status": "drive", "hit": sim._drive_hit}
-    return {"status": "ok" if worst >= margin else "collision", "gap": float(worst), "path_q": path, "drive_q": drive}
+    return {"status": "ok" if worst >= margin else "collision", "gap": float(worst), "grasp": grasp, "path_q": path, "drive_q": drive}
 
 
 @probing
@@ -1128,7 +1142,7 @@ def plan_approach(
             sim, pre_i, grasp_i, neighbors, gripper, roll, pieces, z_safe, cfg,
             require_extract=require_extract and bool(neighbors), target=target, margin=margin,
         )
-        cand.update(roll=roll, gripper=gripper, rank=crank, pre=pre_i, grasp=grasp_i, dxdy=(dx, dy))
+        cand.update(roll=roll, gripper=gripper, rank=crank, pre=pre_i, dxdy=(dx, dy))
         status = cand["status"]
         status_count[status] = status_count.get(status, 0) + 1
         if status != "ik":
