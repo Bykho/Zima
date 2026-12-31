@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from clearance import JAW_BODIES, obstacle_bodies, plan_approach
+from drive import follow_path
 from ik import EE_SITE, gripper_tilt_deg, joint_limit_margin
 from mj import ARM_JOINTS, Sim
 import pickup
@@ -59,25 +60,11 @@ def _descend_fail_reason(desc: dict) -> str:
 
 
 def _follow_q_path(sim: Sim, path_q: list[dict], duration: float, guard=None) -> bool:
-    """Track a list of joint configurations with ctrl only, guard checked every step."""
-    segs = max(1, len(path_q) - 1)
-    n_total = max(30, int(duration / sim.dt))
-    per = max(4, n_total // segs)
-    cur = sim.qpos()
-    for goal in path_q:
-        for i in range(per):
-            u = (i + 1) / per
-            cmd = {k: cur[k] + (goal.get(k, cur[k]) - cur[k]) * u for k in cur}
-            sim.set_ctrl(cmd)
-            sim.step()
-            if guard is not None:
-                hit = guard()
-                if hit:
-                    sim._last_abort = hit
-                    sim.hold(sim.qpos())
-                    return False
-        cur = {k: goal.get(k, cur[k]) for k in cur}
-    sim.hold(cur)
+    """Follow a list of joint configurations, guard checked every step."""
+    start = sim.qpos()
+    if not follow_path(sim, path_q, duration, guard=guard):
+        return False
+    sim.hold({**start, **path_q[-1]})
     sim.step(20)
     return True
 
@@ -116,20 +103,12 @@ def physical_descend(sim: Sim, target, path_q: list[dict], duration: float = 1.2
     }
 
 
-DRIVE_RAD_PER_S = 1.5
 DRIVE_ARRIVE_RAD = 0.05
 
 
 def _follow_drive(sim: Sim, path: list[dict]) -> bool:
-    """Drive the arm through joint waypoints at a bounded speed. False if it stops short of the last.
-
-    A 180 deg wrist flip in 0.35 s saturated the shoulder and elbow servos and
-    the arm sagged onto the rank below.
-    """
-    grip = float(sim.qpos()["gripper"])
-    for q in path:
-        far = max(abs(float(q[j]) - float(sim.qpos()[j])) for j in ARM_JOINTS)
-        _drive_arm(sim, [q], grip, duration=max(0.1, far / DRIVE_RAD_PER_S))
+    """Drive the arm through joint waypoints as fast as the servos can. False if it stops short of the last."""
+    _drive_arm(sim, path, float(sim.qpos()["gripper"]), duration=0.1 * len(path))
     sim.step(20)
     return max(abs(float(path[-1][j]) - float(sim.qpos()[j])) for j in ARM_JOINTS) <= DRIVE_ARRIVE_RAD
 

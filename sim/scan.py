@@ -20,7 +20,8 @@ import mujoco
 import numpy as np
 
 import scene
-from clearance import SELF_MARGIN, self_gap
+from clearance import SELF_MARGIN, drive_hit, plan_drive, self_gap
+from ik import move_qpos
 from mj import probing
 from rgbd import unproject
 from sensor import D405_FAR, DEFAULT_CAMERA, _mujoco_cv_extrinsics, capture
@@ -401,13 +402,47 @@ def _prune_cover(sim, cfg: dict, poses: list[dict], camera: str) -> list[dict]:
     return kept
 
 
-def _clear(sim, geoms, lo, hi, surface) -> bool:
-    """The robot is above the pieces and the table, and the arm does not touch itself."""
+def _headroom(sim, geoms, lo, hi, surface) -> tuple[float, int]:
+    """(metres, geom): how far the lowest robot part is above the pieces, or above the table beside the board."""
     c = _geom_corners(sim, geoms)
     over = (c[..., 0] > lo[0]) & (c[..., 0] < hi[0]) & (c[..., 1] > lo[1]) & (c[..., 1] < hi[1])
-    if np.any(over & (c[..., 2] < surface + SCAN_CLEAR_M)) or np.any(c[..., 2] < surface + 0.01):
-        return False
-    return self_gap(sim) >= SELF_MARGIN
+    room = (c[..., 2] - surface - np.where(over, SCAN_CLEAR_M, 0.01)).min(axis=1)
+    k = int(np.argmin(room))
+    return float(room[k]), int(geoms[k])
+
+
+def _clear(sim, geoms, lo, hi, surface) -> bool:
+    """The robot is above the pieces and the table, and the arm does not touch itself."""
+    return _headroom(sim, geoms, lo, hi, surface)[0] >= 0.0 and self_gap(sim) >= SELF_MARGIN
+
+
+def _go(sim, cfg: dict, pose: dict[str, float], duration: float) -> None:
+    """Drive to a scan pose above the pieces, by another way if the straight one is blocked. ScanCoverError if there is none.
+
+    The scan is what finds the pieces, so the way stays above the tallest one
+    everywhere on the board. A drive that starts lower may only rise.
+    """
+    geoms, surface = _robot_geoms(sim), scene._board(cfg)[3]
+    lo, hi = _board_box(cfg)
+    floor = min(0.0, _headroom(sim, geoms, lo, hi, surface)[0]) - 5e-4
+
+    def too_low() -> dict | None:
+        room, g = _headroom(sim, geoms, lo, hi, surface)
+        if room >= floor:
+            return None
+        part = sim.body_name(int(sim.model.geom_bodyid[g]))
+        return {"robot": part, "body": "the height of the pieces", "clearance_mm": round(room * 1000.0, 2)}
+
+    path = plan_drive(sim, {**pose, "gripper": SCAN_GRIPPER}, [], surface + SCAN_CLEAR_M + 0.03, rule=too_low)
+    hit = sim._drive_hit if path is None else None
+    for q in path or []:
+        if not move_qpos(sim, q, duration=duration / len(path)):
+            hit = drive_hit(sim, [q])
+            break
+    if hit is not None:
+        raise ScanCoverError(
+            f"no way to a scan pose: {hit['robot']} would come within {hit['clearance_mm']} mm of {hit['body']}"
+        )
 
 
 @probing
@@ -610,10 +645,8 @@ def _square_mask(hm: scene.HeightMap, cfg: dict, squares: list[str]) -> np.ndarr
     return mask
 
 
-def scan_squares(sim, cfg: dict, squares: list[str], prior: Scan, duration: float = 0.6, physics: bool = True) -> Scan:
+def scan_squares(sim, cfg: dict, squares: list[str], prior: Scan, duration: float = 0.6) -> Scan:
     """Look again only at squares where a piece moved. Other cells stay from the last sweep."""
-    from ik import move_qpos
-
     squares = [sq for sq in squares if sq]
     hm = scene.HeightMap(
         origin=np.array(prior.hm.origin, dtype=float),
@@ -637,8 +670,7 @@ def scan_squares(sim, cfg: dict, squares: list[str], prior: Scan, duration: floa
     poses = _poses_for_squares(sim, cfg, squares)
     views = 0
     for q in poses:
-        if not move_qpos(sim, {**q, "gripper": SCAN_GRIPPER}, duration=duration, physics=physics):
-            raise ScanCoverError("the arm would touch itself on the way to a scan pose")
+        _go(sim, cfg, q, duration)
         pts, lum = _observe(sim, capture(sim), geoms)
         if len(pts):
             cell_i = np.floor((pts[:, 0] - hm.origin[0]) / hm.cell).astype(int)
@@ -658,10 +690,8 @@ def scan_squares(sim, cfg: dict, squares: list[str], prior: Scan, duration: floa
     return out
 
 
-def scan_board(sim, cfg: dict, duration: float = 0.6, physics: bool = True) -> Scan:
+def scan_board(sim, cfg: dict, duration: float = 0.6) -> Scan:
     """Visit scan poses, fuse depth and brightness. Caller raises the arm first."""
-    from ik import move_qpos
-
     hm = scene.empty_heightmap(cfg)
     acc = np.zeros(hm.shape)
     cnt = np.zeros(hm.shape, dtype=np.int32)
@@ -675,8 +705,7 @@ def scan_board(sim, cfg: dict, duration: float = 0.6, physics: bool = True) -> S
     fy, w, h, cos_tilt = _view_params(sim, cfg, DEFAULT_CAMERA)
     actual = np.zeros(len(squares), dtype=int)
     for q in poses:
-        if not move_qpos(sim, {**q, "gripper": SCAN_GRIPPER}, duration=duration, physics=physics):
-            raise ScanCoverError("the arm would touch itself on the way to a scan pose")
+        _go(sim, cfg, q, duration)
         actual += _seen_mask(sim, board_pts, fy, w, h, cos_tilt, DEFAULT_CAMERA).astype(int)
         pts, lum = _observe(sim, capture(sim), geoms)
         scene.integrate_points(hm, pts)

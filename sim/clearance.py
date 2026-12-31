@@ -8,10 +8,12 @@ Grasp EE XY, close target, and empty-board opening stay frozen.
 
 from __future__ import annotations
 
+from itertools import combinations
+
 import numpy as np
 
 from ik import solve_ik, solve_ik_down
-from mj import probing
+from mj import ARM_JOINTS, probing
 from occupancy import neighbor_occupancy
 from robot import MIN_OPEN_RAD
 from squares import parse_square
@@ -487,8 +489,11 @@ def neighbor_approach_gap(sim, neighbors: list[str]) -> float:
 
 
 # Arm links that can reach each other. Neighbouring links touch at their joint,
-# and every other pair stays apart over the whole joint range.
+# and every other pair stays apart over the whole joint range. The board,
+# bowl and nest are as fixed as the base, and only the jaws have any business near them.
+_FIXED = ("board", "capture_bowl", "reorient_nest")
 _SELF_PAIRS = (
+    (_FIXED, ["upper_arm", "lower_arm", "wrist", "camera_mount"]),
     (("base", "shoulder"), ["lower_arm", "wrist", "gripper", "moving_jaw_so101_v1", "camera_mount"]),
     (("upper_arm",), ["wrist", "gripper", "moving_jaw_so101_v1", "camera_mount"]),
 )
@@ -496,10 +501,16 @@ SELF_MARGIN = 0.002
 DRIVE_MARGIN = 0.004
 _TRANSIT_ABOVE_M = 0.04
 _DRIVE_STEP_RAD = 0.04
+# Which joints move first when all together is blocked: every split of the arm joints in two, fewest first.
+_JOINTS_FIRST = [c for r in range(1, len(ARM_JOINTS)) for c in combinations(ARM_JOINTS, r)]
 
 
 class ArmBlockedError(RuntimeError):
     """The arm cannot move without touching itself, the board or a piece. The message names both parts."""
+
+
+class ArmOffPathError(ArmBlockedError):
+    """The arm left the path that was checked and did not come back."""
 
 
 _PAN_STEP_RAD = 0.02
@@ -529,8 +540,15 @@ def check_base_clear(sim) -> None:
 
 
 def self_gap(sim) -> float:
-    """Min gap between arm links that can touch each other, camera included."""
+    """Min gap between arm links that can touch each other, and from the links and camera to the board, bowl and nest."""
     return min(_min_gap(sim, a, b) for a, b in _SELF_PAIRS)
+
+
+def arm_nearest(sim) -> dict:
+    """The closest arm part and whatever it is closest to: another arm part, the fixed scene or a piece it is not handling."""
+    others = [*obstacle_bodies(sim, skip={getattr(sim, "target_id", None)}), *_FIXED]
+    pairs = [_self_pair(sim), closest_pair(sim, APPROACH_BODIES, others)]
+    return min((p for p in pairs if p), key=lambda p: p["clearance_mm"])
 
 
 def _self_pair(sim) -> dict:
@@ -538,12 +556,12 @@ def _self_pair(sim) -> dict:
 
 
 @probing
-def drive_hit(sim, path: list[dict], pieces: list[str] = ()) -> dict | None:
+def drive_hit(sim, path: list[dict], pieces: list[str] = (), rule=None) -> dict | None:
     """What a joint-space drive from the current pose through `path` comes too close to, or None.
 
-    Arm links keep SELF_MARGIN from each other and DRIVE_MARGIN from `pieces`.
-    A drive that starts closer than that may leave, not get closer. Leaves the
-    arm where it was.
+    Arm links keep SELF_MARGIN from each other and the fixed scene, and DRIVE_MARGIN from `pieces`.
+    A drive that starts closer than that may leave, not get closer. `rule` is an
+    extra check of each pose that returns a hit or None. Leaves the arm where it was.
     """
     pieces = list(pieces)
     start = a = sim.qpos()
@@ -559,6 +577,8 @@ def drive_hit(sim, path: list[dict], pieces: list[str] = ()) -> dict | None:
                 hit = _self_pair(sim)
             elif pieces and neighbor_approach_gap(sim, pieces) < piece_floor:
                 hit = closest_pair(sim, APPROACH_BODIES, pieces)
+            elif rule is not None:
+                hit = rule()
             if hit:
                 sim.set_qpos(start, hold=False)
                 return hit
@@ -582,23 +602,25 @@ def _rise(sim, z: float) -> list[dict]:
 
 
 @probing
-def plan_drive(sim, goal: dict, pieces: list[str], z_safe: float, above: list[dict] = ()) -> list[dict] | None:
+def plan_drive(sim, goal: dict, pieces: list[str], z_safe: float, above: list[dict] = (), rule=None) -> list[dict] | None:
     """Joint waypoints from the current pose to `goal` that touch nothing, or None.
 
     Straight there, else up to z_safe first, else also down through `above`
-    (poses over the goal, highest first). None leaves the hit in sim._drive_hit.
+    (poses over the goal, highest first), else some joints before the others.
+    None leaves the hit in sim._drive_hit. `rule` as in drive_hit.
     """
     rise = _rise(sim, z_safe)
     routes = [[goal], [*rise, goal]]
     for k in range(len(above) - 1, -1, -1):
         routes += [[*above[k:], goal], [*rise, *above[k:], goal]]
-    first = None
+    routes += [[{j: goal[j] for j in first}, goal] for first in _JOINTS_FIRST]
+    blocked = None
     for route in routes:
-        hit = drive_hit(sim, route, pieces)
+        hit = drive_hit(sim, route, pieces, rule)
         if hit is None:
             return route
-        first = first or hit
-    sim._drive_hit = first
+        blocked = blocked or hit
+    sim._drive_hit = blocked
     return None
 
 
@@ -872,6 +894,12 @@ def _close_sweep_gap(sim, open_g: float, neighbors: list[str], tgt: list[str]) -
     return float(worst)
 
 
+def _jaws_over_board(sim, q: dict) -> float:
+    """Gap between the jaws and the board at joints `q`. Leaves the arm there."""
+    sim.set_qpos(q, hold=True)
+    return _min_gap(sim, JAW_BODIES, ["board"])
+
+
 @probing
 def _candidate_clear(
     sim,
@@ -893,15 +921,23 @@ def _candidate_clear(
     path_q goes from pre down to the grasp and drive_q from the current pose to
     its first pose. Both are what the arm then follows. Every pose keeps `margin`
     from every bystander and SELF_MARGIN between arm links, and the jaws do not
-    land on the target on the way down (they close on it afterwards). 'collision'
+    land on the target on the way down (they close on it afterwards) or reach
+    the board: "grasp" is the grip after raising it for that. 'collision'
     still returns its paths, for the near-miss fallback.
     """
     margin = approach_margin_m(cfg) if margin is None else float(margin)
     start = {**sim.qpos(), "gripper": float(gripper)}
     tgt = [target] if target else []
     path = _climb(sim, pre, grasp, roll, gripper)
+    dip = 0.0 if path is None else SELF_MARGIN - _jaws_over_board(sim, path[-1])
+    if dip > 0.0:
+        # A leaning hand holds one jaw corner lower than the other: grip that much higher.
+        grasp = np.asarray(grasp, dtype=float) + [0.0, 0.0, dip]
+        path = _climb(sim, pre, grasp, roll, gripper)
     if path is None:
         return {"status": "ik"}
+    if _jaws_over_board(sim, path[-1]) < _HARD_MARGIN:
+        return {"status": "collision", "hit": closest_pair(sim, JAW_BODIES, ["board"])}
     worst = 1.0
     for q in path:
         sim.set_qpos(q, hold=True)
@@ -929,7 +965,7 @@ def _candidate_clear(
     drive = plan_drive(sim, path[0], pieces, z_safe, above)
     if drive is None:
         return {"status": "drive", "hit": sim._drive_hit}
-    return {"status": "ok" if worst >= margin else "collision", "gap": float(worst), "path_q": path, "drive_q": drive}
+    return {"status": "ok" if worst >= margin else "collision", "gap": float(worst), "grasp": grasp, "path_q": path, "drive_q": drive}
 
 
 @probing
@@ -1106,7 +1142,7 @@ def plan_approach(
             sim, pre_i, grasp_i, neighbors, gripper, roll, pieces, z_safe, cfg,
             require_extract=require_extract and bool(neighbors), target=target, margin=margin,
         )
-        cand.update(roll=roll, gripper=gripper, rank=crank, pre=pre_i, grasp=grasp_i, dxdy=(dx, dy))
+        cand.update(roll=roll, gripper=gripper, rank=crank, pre=pre_i, dxdy=(dx, dy))
         status = cand["status"]
         status_count[status] = status_count.get(status, 0) + 1
         if status != "ik":

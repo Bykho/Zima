@@ -15,11 +15,13 @@ from clearance import (
     _arm_base_xy,
     drive_hit,
     near_bodies,
+    neighbor_approach_gap,
     obstacle_bodies,
     safe_transit_ee_z,
     transit_clearances,
     transit_nontarget_hit,
 )
+from drive import follow_path
 from ik import CARRY_ORI_WEIGHT, EE_SITE, gripper_tilt_deg, move_lin, solve_ik, solve_ik_down
 from mj import ARM_JOINTS, Sim, probing
 from pickup import (
@@ -51,6 +53,7 @@ _LEVEL_PINCH_MIN_DEG = 2.5
 
 
 _PLACE_MARGIN_M = 0.003
+_LET_GO_RAD = 0.1  # least the jaws open to let go: the pads part by about 8 mm
 
 
 def _carry_candidates(start, goal, cfg: dict, n_wp: int, lock: tuple[str, ...]):
@@ -331,16 +334,29 @@ def _plan_place(
     return best if best is not None else out
 
 
+def _release_beside(sim: Sim, avoid: list[str], grip: float, widest: float) -> float:
+    """Widest opening, up to `widest`, that keeps the opened jaws off the pieces beside them; at least enough to let go."""
+    least = min(widest, grip + _LET_GO_RAD)
+    n = max(1, int(np.ceil((widest - least) / 0.05)))
+    for g in np.linspace(widest, least, n + 1):
+        sim.set_qpos({"gripper": float(g)}, hold=False)
+        if not avoid or neighbor_approach_gap(sim, avoid) >= plumb.PLUMB_LOWER_GAP_M:
+            return float(g)
+    return float(least)
+
+
 def _plumb_transport(
-    sim: Sim, tid: str, result: dict, dest_xy, piece_place_z: float, lift_z: float, obstacles: list[str]
+    sim: Sim, tid: str, result: dict, dest_xy, piece_place_z: float, lift_z: float, obstacles: list[str], release_open: float
 ) -> dict | None:
     """Lift, carry and lower with the held piece kept upright (carry.py).
 
     Keeps the wrist roll of the grasp if the arm can carry and lower with it,
     else turns the wrist on the way across to the roll whose path leans the
-    piece least, because a leaning piece slips round the pinch.
-    None: no plumb path exists, nothing moved. Otherwise {"place": ee} or
-    {"failure_reason": ...} after the arm has moved.
+    piece least, because a leaning piece slips round the pinch. It also turns
+    if the jaws could not open fully beside the neighbours, to a roll where they
+    can open the most.
+    None: no plumb path exists, nothing moved. Otherwise {"place": ee, "release":
+    opening} or {"failure_reason": ...} after the arm has moved.
     """
     v_local, p_local = plumb.hand_frame(sim, tid)
     avoid = [n for n in obstacles if n not in (tid, "board")]
@@ -351,11 +367,11 @@ def _plumb_transport(
     low = [float(gpos[0]), float(gpos[1]), float(gpos[2]) + end]
     up = [float(gpos[0]), float(gpos[1]), z_t]
     loose = plumb.AIRBORNE_TILT_DEG
-    snap = {j: sim.qpos()[j] for j in ARM_JOINTS}
+    snap, grip = {j: sim.qpos()[j] for j in ARM_JOINTS}, float(sim.qpos()["gripper"])
 
     @probing
     def _plan(sim, roll: float):
-        """(lean_deg, place, hover, over, down) for one wrist roll at the destination, or why there is none."""
+        """(release, lean_deg, place, hover, over, down) for one wrist roll at the destination, or why there is none."""
         try:
             sim.set_qpos({"wrist_roll": roll}, hold=True)
             place = plumb.ee_for_piece(sim, [dest_xy[0], dest_xy[1], piece_place_z], v_local, p_local)
@@ -368,24 +384,33 @@ def _plumb_transport(
             if over is None:
                 return {"no_carry": sim.plumb_fail}
             sim.set_qpos(over[-1], hold=True)
-            down = plumb.plan(sim, [(above, loose), (place, plumb.PLACE_TILT_DEG)], v_local, avoid, gap=0.002)
+            down = plumb.plan(sim, [(above, loose), (place, plumb.PLACE_TILT_DEG)], v_local, avoid, gap=plumb.PLUMB_LOWER_GAP_M)
             if down is None:
                 return {"no_lower": sim.plumb_fail}
-            return plumb.max_lean_deg(sim, over + down, v_local), place, hover, over, down
+            sim.set_qpos(down[-1], hold=False)
+            return _release_beside(sim, avoid, grip, release_open), plumb.max_lean_deg(sim, over + down, v_local), place, hover, over, down
         finally:
-            sim.set_qpos(snap, hold=True)
+            sim.set_qpos({**snap, "gripper": grip}, hold=False)
 
     rolls = _carry_rolls(sim)
     found = _plan(sim, rolls[0])
     roll = rolls[0]
-    if isinstance(found, dict):
-        result["plumb"] = found
-        turned = {r: got for r in rolls[1:] if not isinstance(got := _plan(sim, r), dict)}
-        if not turned:
+    if isinstance(found, dict) or found[0] < release_open:
+        kept = not isinstance(found, dict)
+        ways = {roll: found} if kept else {}
+        if not kept:
+            result["plumb"] = found
+        for r in rolls[1:]:
+            got = _plan(sim, r)
+            if not isinstance(got, dict):
+                ways[r] = got
+                if kept and got[0] >= release_open:
+                    break  # turned only to open wider: the nearest roll that can is enough
+        if not ways:
             return None
-        roll = min(turned, key=lambda r: (round(turned[r][0]), abs(r - rolls[0])))
-        found = turned[roll]
-    lean, place, hover, over, down = found
+        roll = min(ways, key=lambda r: (-ways[r][0], round(ways[r][1]), abs(r - rolls[0])))
+        found = ways[roll]
+    release, lean, place, hover, over, down = found
     result["plumb"] = "ok"
     result["carry_lean_deg"] = round(lean, 1)
     result["carry_turn_deg"] = round(float(np.degrees(roll - snap["wrist_roll"])), 1)
@@ -404,23 +429,16 @@ def _plumb_transport(
     plumb.follow(sim, down, plumb.PLUMB_LOWER_SPEED_MPS, guard=lambda: _place_lower_guard(sim, tid, bystanders))
     if getattr(sim, "_last_abort", None) not in (None, "board"):
         result.setdefault("place_diag", {})["lower_bystander"] = sim._last_abort
-    return {"place": [float(v) for v in place]}
+    return {"place": [float(v) for v in place], "release": release}
 
 
 def _roll_holding(sim: Sim, target_roll: float) -> bool:
-    """Roll the wrist under physics while every other ctrl (the gripper
-    squeeze in particular) stays exactly as the close left it. False, with
+    """Roll the wrist under physics while the gripper squeeze stays exactly as the close left it. False, with
     nothing moved, if the arm would touch itself."""
     if drive_hit(sim, [{"wrist_roll": float(target_roll)}]) is not None:
         return False
-    aid = sim._act["wrist_roll"]
-    cur = float(sim.qpos()["wrist_roll"])
-    n = max(20, int(max(0.3, 0.4 * abs(target_roll - cur)) / sim.dt))
-    for i in range(n):
-        u = (i + 1) / n
-        u = u * u * (3 - 2 * u)
-        sim.data.ctrl[aid] = cur + (target_roll - cur) * u
-        sim.step()
+    turn = abs(target_roll - float(sim.qpos()["wrist_roll"]))
+    follow_path(sim, [{"wrist_roll": float(target_roll)}], max(0.3, 0.4 * turn))
     sim.step(10)
     return True
 
@@ -708,7 +726,7 @@ def carry(m: Move, use_plumb: bool = True, legacy_fallback: bool = True):
     plumbed = None
     plumb_applies = not off_board and not sc.get("_from_nest") and sc.get("stop_after") != "lift"
     if use_plumb and plumb_applies:
-        plumbed = _plumb_transport(sim, tid, result, dest_xy, surface + place_hover, lift_z, obstacles)
+        plumbed = _plumb_transport(sim, tid, result, dest_xy, surface + place_hover, lift_z, obstacles, release_open)
         if plumbed is None and not legacy_fallback:
             result["failure_reason"] = "IK_NO_SOLUTION"
             result["failure_check"] = "plumb"
@@ -721,6 +739,7 @@ def carry(m: Move, use_plumb: bool = True, legacy_fallback: bool = True):
         return Fail("carry", result["failure_reason"], "pick")
     if plumbed is not None:
         place = plumbed["place"]
+        m.release_open = plumbed["release"]
     else:
         log_state(sim, "006_lift")
         # Locked-wrist +Z from inside ~190 mm of the base is poorly tracked or

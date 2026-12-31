@@ -324,7 +324,7 @@ def test_reachable_approach_near_base():
 def test_open_jaw_on_board_is_no_grip():
     """An open jaw pushed into the board loads the servo like a grip; only a commanded close counts."""
     import numpy as np
-    from ik import move_ik
+    from ik import move_ik, solve_ik_down
     from pickup import FULL_BOARD_XML, close_gripper, seed_vertical
     from robot import GRIP_LOAD_HELD, jaw_squeezing
 
@@ -341,7 +341,15 @@ def test_open_jaw_on_board_is_no_grip():
         lean = np.radians(lean_deg)
         down = [float(np.sin(lean)), 0.0, float(-np.cos(lean))]
         for h in heights:
-            move_ik(sim, [x, y, z + h], duration=0.5, down=True, x_axis=down, lock_joints=("wrist_roll",))
+            if h > 0:
+                move_ik(sim, [x, y, z + h], duration=0.5, down=True, x_axis=down, lock_joints=("wrist_roll",))
+                continue
+            # A drive would stop at the board. Pressing on it is the point here.
+            with sim.probe():
+                solve_ik_down(sim, [x, y, z + h], x_axis=down, lock_joints=("wrist_roll",))
+                q = sim.qpos()
+            sim.set_ctrl(q)
+            sim.step(100)
         sim.step(40)
         return sim
 
@@ -407,6 +415,115 @@ def test_planned_descend_tracks_xy():
         ok,
         f"planned={plan['ok']} drive={ok_drive} xy_drift={drift[0]*1000:.1f}mm z_err={z_err*1000:.1f}mm",
     )
+
+
+def _raised_arm(x: float, y: float) -> Sim:
+    """An arm on a 60 mm riser, where a fast swing brings the hand close to the shoulder."""
+    cfg = load_config()
+    cfg["sim"]["arm_base_position"] = [x, y, 0.0624]
+    return Sim(cfg=cfg)
+
+
+_ARM = {"base", "shoulder", "upper_arm", "lower_arm", "wrist", "gripper", "moving_jaw_so101_v1", "camera_mount"}
+
+
+def _watch_arm(sim) -> dict:
+    """Record, at every step, how far a joint is from its target and any contact between arm parts."""
+    from mj import ARM_JOINTS
+
+    seen = {"lag_deg": 0.0, "touch": None}
+
+    def _hook():
+        q = sim.qpos()
+        lag = max(abs(float(sim.data.ctrl[sim._act[j]]) - q[j]) for j in ARM_JOINTS)
+        seen["lag_deg"] = max(seen["lag_deg"], lag * 57.3)
+        for i in range(sim.data.ncon):
+            c = sim.data.contact[i]
+            pair = [sim.body_name(int(sim.model.geom_bodyid[g])) for g in (c.geom1, c.geom2)]
+            if c.dist < 0 and _ARM.issuperset(pair):
+                seen["touch"] = seen["touch"] or f"{pair[0]}-{pair[1]} {-c.dist * 1000:.2f}mm"
+
+    sim.on_step = _hook
+    return seen
+
+
+def test_fast_carry_stays_on_path():
+    """One leg of the a2a4 carry: 46 deg of lift and 25 of elbow, asked for in 0.08 s."""
+    from ik import move_ik
+
+    sim = _raised_arm(0.078, 0.045)
+    sim.pose_arm_for_setup({"shoulder_pan": 0.3455, "shoulder_lift": 0.2286, "elbow_flex": 0.6185,
+                            "wrist_flex": 1.458, "wrist_roll": -1.4062, "gripper": -0.0708})
+    sim.step(20)
+    seen = _watch_arm(sim)
+    ok = move_ik(sim, [0.1807, 0.0091, 0.0765], duration=0.083, lock_joints=("wrist_roll",), ori_weight=0.12)
+    sim.close()
+    return check(
+        "fast carry stays on its path",
+        ok and seen["touch"] is None and seen["lag_deg"] < 1.0,
+        f"arrived={ok} worst joint {seen['lag_deg']:.1f} deg from its target, arm touch={seen['touch']}",
+    )
+
+
+def test_blocked_scan_drive_goes_round():
+    """Two scan poses that are both clear, with the camera mount too close to the shoulder on the straight way between."""
+    from clearance import drive_hit, plan_drive
+    from ik import move_qpos
+
+    sim = _raised_arm(0.08, 0.047)
+    sim.pose_arm_for_setup({"shoulder_pan": -1.281, "shoulder_lift": -0.575, "elbow_flex": 0.688,
+                            "wrist_flex": 1.487, "wrist_roll": -2.05, "gripper": 0.0})
+    goal = {"shoulder_pan": -0.407, "shoulder_lift": -0.934, "elbow_flex": 0.704,
+            "wrist_flex": 1.52, "wrist_roll": 2.552, "gripper": 0.0}
+    straight = drive_hit(sim, [goal])
+    path = plan_drive(sim, goal, [], 0.12)
+    seen = _watch_arm(sim)
+    ok = path is not None and all(move_qpos(sim, q, duration=0.3) for q in path)
+    off = max(abs(sim.qpos()[j] - goal[j]) for j in goal)
+    sim.close()
+    return check(
+        "blocked scan drive goes round",
+        straight is not None and ok and off < 0.02 and seen["touch"] is None,
+        f"straight={straight} route={'none' if path is None else len(path)} arm touch={seen['touch']}",
+    )
+
+
+def test_leaning_grip_clears_board():
+    """The hand leans 28 deg at h2, so at this roll one jaw corner hangs lower than the grip point."""
+    from clearance import JAW_BODIES, closest_pair, plan_approach
+
+    sim = _raised_arm(0.08, 0.045)
+    xy = square_to_world("h2", load_config())
+    plan = plan_approach(sim, [xy[0], xy[1], 0.12], [xy[0], xy[1], 0.03], 0.2, [], force_roll=-0.59, lock_roll=True)
+    gap = None
+    if plan["ok"]:
+        sim.set_qpos(plan["path_q"][-1])
+        gap = closest_pair(sim, JAW_BODIES, ["board"])["clearance_mm"]
+    sim.close()
+    return check("leaning grip clears the board", gap is not None and gap >= 1.5, f"jaws {gap} mm above the board")
+
+
+def test_arm_off_path_stops():
+    """A drive into the board stops and says why, instead of pressing on."""
+    from clearance import ArmOffPathError
+    from drive import follow_path
+
+    sim = Sim()
+    xy = square_to_world("d4", load_config())
+    _pose_by_ik(sim, [xy[0], xy[1], 0.06])
+    sim.step(20)
+    with sim.probe():
+        solve_ik(sim, [xy[0], xy[1], 0.0])
+        below = sim.qpos()
+        sim.set_qpos({**below, "shoulder_lift": below["shoulder_lift"] + 0.1})
+        below = sim.qpos()
+    said = ""
+    try:
+        follow_path(sim, [below], 0.6)
+    except ArmOffPathError as exc:
+        said = str(exc)
+    sim.close()
+    return check("arm off its path stops", "board" in said, said or "no error")
 
 
 def test_nest_stands_fallen():
@@ -701,6 +818,10 @@ def main():
         test_reachable_approach_near_base(),
         test_open_jaw_on_board_is_no_grip(),
         test_planned_descend_tracks_xy(),
+        test_fast_carry_stays_on_path(),
+        test_blocked_scan_drive_goes_round(),
+        test_leaning_grip_clears_board(),
+        test_arm_off_path_stops(),
         test_world_is_physics_only(),
     ]
     if not quick:

@@ -11,6 +11,7 @@ from contextlib import nullcontext
 
 import numpy as np
 
+from drive import follow_path
 from fast import enabled as fast_enabled, motion_scale
 from mj import ARM_JOINTS, Sim
 
@@ -503,7 +504,7 @@ def _no_kinematic(physics: bool) -> None:
 
 
 def _interp_n(sim: Sim, duration: float) -> int:
-    """Physics steps for a move. Carries keep the old floor so the grasp can track."""
+    """Fewest physics steps for a move. Carries keep the old floor so the grasp can track."""
     duration = max(1e-3, float(duration) * motion_scale())
     n = int(round(duration / sim.dt))
     return max(8 if fast_enabled() else 30, n)
@@ -553,19 +554,9 @@ def move_ik(
                 return False
     if not solved:
         return False
-    n = _interp_n(sim, duration)
-    for i in range(n):
-        u = (i + 1) / n
-        u = u * u * (3 - 2 * u)
-        sim.set_ctrl({k: start[k] + (goal[k] - start[k]) * u for k in start})
-        sim.step()
-        if guard is not None:
-            hit = guard()
-            if hit:
-                sim._last_abort = hit
-                sim.hold(sim.qpos())
-                _store_ik_fail(sim, target_pos, extra={"check": "guard"})
-                return False
+    if not follow_path(sim, [goal], _interp_n(sim, duration) * sim.dt, guard=guard):
+        _store_ik_fail(sim, target_pos, extra={"check": "guard"})
+        return False
     sim.hold(goal)
     extra = (4 if fast_enabled() else 20) if settle is None else max(0, int(settle))
     if extra:
@@ -617,12 +608,7 @@ def move_qpos(sim: Sim, goal: dict[str, float], duration: float = 1.0, physics: 
     if drive_hit(sim, [goal]) is not None:
         return False
     start = sim.qpos()
-    n = _interp_n(sim, duration)
-    for i in range(n):
-        u = (i + 1) / n
-        u = u * u * (3 - 2 * u)
-        sim.set_ctrl({k: start[k] + (goal.get(k, start[k]) - start[k]) * u for k in start})
-        sim.step()
+    follow_path(sim, [{**start, **goal}], _interp_n(sim, duration) * sim.dt)
     sim.hold({**start, **goal})
     sim.step(4 if fast_enabled() else 16)
     return True
