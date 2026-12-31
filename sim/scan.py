@@ -467,6 +467,101 @@ def _fuse_brightness(hm: scene.HeightMap, acc: np.ndarray, cnt: np.ndarray, pts:
     np.add.at(cnt, (i[m], j[m]), 1)
 
 
+def _square_index(square: str) -> int:
+    return 8 * FILES.index(square[0]) + int(square[1]) - 1
+
+
+def _poses_for_squares(sim, cfg: dict, squares: list[str]) -> list[dict[str, float]]:
+    """Smallest subset of the cached cover that still sees each named square."""
+    all_squares, pts = _board_squares(cfg)
+    index = {sq: i for i, sq in enumerate(all_squares)}
+    want = [index[sq] for sq in squares if sq in index]
+    if not want:
+        return []
+    poses = scan_poses(sim, cfg)
+    fy, w, h, cos_tilt = _view_params(sim, cfg, DEFAULT_CAMERA)
+    snap = sim.qpos()
+    masks = []
+    try:
+        for q in poses:
+            sim.set_qpos({**snap, **q, "gripper": SCAN_GRIPPER}, hold=False)
+            masks.append(_seen_mask(sim, pts, fy, w, h, cos_tilt, DEFAULT_CAMERA))
+    finally:
+        sim.set_qpos(snap, hold=True)
+    need = np.zeros(len(all_squares), dtype=int)
+    for i in want:
+        need[i] = 1
+    chosen: list[dict[str, float]] = []
+    left = list(range(len(poses)))
+    while np.any(need[want] < 1) and left:
+        gains = [int((masks[k] & (need < 1)).sum()) for k in left]
+        best = int(np.argmax(gains))
+        if gains[best] == 0:
+            break
+        k = left.pop(best)
+        chosen.append(poses[k])
+        need += masks[k].astype(int)
+    missed = [all_squares[i] for i in want if int(need[i]) < 1]
+    if missed:
+        raise ScanCoverError(f"moved squares not seen by the cached scan cover: {missed}")
+    return chosen
+
+
+def _square_mask(hm: scene.HeightMap, cfg: dict, squares: list[str]) -> np.ndarray:
+    idx = hm.square_cells(cfg)
+    mask = np.zeros(hm.shape, dtype=bool)
+    for sq in squares:
+        mask |= idx == _square_index(sq)
+    return mask
+
+
+def scan_squares(sim, cfg: dict, squares: list[str], prior: Scan, duration: float = 0.6, physics: bool = True) -> Scan:
+    """Look again only at squares where a piece moved. Other cells stay from the last sweep."""
+    from ik import move_qpos
+
+    squares = [sq for sq in squares if sq]
+    hm = scene.HeightMap(
+        origin=np.array(prior.hm.origin, dtype=float),
+        cell=float(prior.hm.cell),
+        surface_z=float(prior.hm.surface_z),
+        height=np.array(prior.hm.height, dtype=float),
+        hits=np.array(prior.hm.hits, dtype=np.int32),
+    )
+    bright = np.array(prior.bright, dtype=float)
+    if not squares:
+        out = Scan(hm=hm, bright=bright, views=0)
+        out.pieces = detect_pieces(out, cfg)
+        return out
+    mask = _square_mask(hm, cfg, squares)
+    hm.height[mask] = np.nan
+    hm.hits[mask] = 0
+    bright[mask] = np.nan
+    acc = np.zeros(hm.shape)
+    cnt = np.zeros(hm.shape, dtype=np.int32)
+    geoms = arm_geoms(sim)
+    poses = _poses_for_squares(sim, cfg, squares)
+    views = 0
+    for q in poses:
+        move_qpos(sim, {**q, "gripper": SCAN_GRIPPER}, duration=duration, physics=physics)
+        pts, lum = _observe(sim, capture(sim), geoms)
+        if len(pts):
+            cell_i = np.floor((pts[:, 0] - hm.origin[0]) / hm.cell).astype(int)
+            cell_j = np.floor((pts[:, 1] - hm.origin[1]) / hm.cell).astype(int)
+            nx, ny = hm.shape
+            inside = (cell_i >= 0) & (cell_i < nx) & (cell_j >= 0) & (cell_j < ny)
+            keep = np.zeros(len(pts), dtype=bool)
+            keep[inside] = mask[cell_i[inside], cell_j[inside]]
+            pts, lum = pts[keep], lum[keep]
+        scene.integrate_points(hm, pts)
+        _fuse_brightness(hm, acc, cnt, pts, lum)
+        views += 1
+    seen = cnt > 0
+    bright[seen] = acc[seen] / cnt[seen]
+    out = Scan(hm=hm, bright=bright, views=views)
+    out.pieces = detect_pieces(out, cfg)
+    return out
+
+
 def scan_board(sim, cfg: dict, duration: float = 0.6, physics: bool = True) -> Scan:
     """Visit scan poses, fuse depth and brightness. Caller raises the arm first."""
     from ik import move_qpos

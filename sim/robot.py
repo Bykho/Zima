@@ -301,6 +301,8 @@ class Robot(Sim):
             self._hide_all()
             self.known.clear()
             self.last_seen.clear()
+        self._board_scan = None
+        self._moved_squares = set()
         self._sync()
 
     def close(self):

@@ -128,10 +128,10 @@ def confirm(m: Move):
 class WristScan:
     """Whole-board wrist scan, classified and written into the belief (`perceive.perceive_board`)."""
 
-    def scan(self, sim, cfg: dict) -> dict:
+    def scan(self, sim, cfg: dict, full: bool = False) -> dict:
         from perceive import perceive_board
 
-        return perceive_board(sim, cfg)
+        return perceive_board(sim, cfg, full=full)
 
 
 @register("observe", "wrist_vision")
