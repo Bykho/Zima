@@ -1326,6 +1326,33 @@ def find_pregrasp_pose(sim: Sim, cfg: dict, grasp_xy) -> list[float] | None:
     return hits[0] if hits else None
 
 
+def piece_height(tid: str) -> float:
+    return float((PIECES.get(body_kind(tid) or tid) or {}).get("height", 0.04))
+
+
+def piece_top_xyz(cfg: dict, tid: str, square: str | None = None, xy=None) -> list[float]:
+    """World XYZ of the upright piece top. `xy` overrides the square centre."""
+    surface = float(cfg.get("sim", {}).get("board", {}).get("surface_z", 0.02))
+    if xy is None:
+        x, y, _ = square_to_world(square, cfg)
+    else:
+        x, y = float(xy[0]), float(xy[1])
+    return [float(x), float(y), surface + piece_height(tid)]
+
+
+def _frame_sees_point(obs, xyz) -> bool:
+    """True if world XYZ is in this RGB-D frame and D405 range."""
+    xyz = np.asarray(xyz, dtype=np.float64)
+    x_c = np.asarray(obs.R, dtype=np.float64).T @ (xyz - np.asarray(obs.t, dtype=np.float64))
+    z = float(x_c[2])
+    if z < float(obs.near) or z > float(obs.far):
+        return False
+    h, w = np.asarray(obs.depth).shape
+    u = float(obs.K[0, 0] * x_c[0] / z + obs.K[0, 2])
+    v = float(obs.K[1, 1] * x_c[1] / z + obs.K[1, 2])
+    return 4.0 <= u < w - 4.0 and 4.0 <= v < h - 4.0
+
+
 def locate_queen(sim: Sim, cfg: dict, result: dict, square: str) -> np.ndarray | None:
     """RGB-D estimate from the wrist sensor. Ground truth is logged for evaluation only."""
     tid = _tid(sim)
@@ -1338,12 +1365,21 @@ def locate_queen(sim: Sim, cfg: dict, result: dict, square: str) -> np.ndarray |
     if hasattr(sim, "believe"):
         surface = float(cfg.get("sim", {}).get("board", {}).get("surface_z", 0.02))
         seen = observe_piece(obs, cfg, square, grow=1.0)
-        height = float((PIECES.get(body_kind(tid) or tid) or {}).get("height", 0.04))
+        height = piece_height(tid)
         hidden = _own_hand_hides(sim, square_to_world(square, cfg, z=surface))
-        upright = seen is None or hidden or seen["top_h"] > VERIFY_UPRIGHT_FRAC * height
-        quat = (1.0, 0.0, 0.0, 0.0) if upright else (0.7071068, 0.7071068, 0.0, 0.0)
+        top = piece_top_xyz(cfg, tid, square, xy=est)
+        top_in_frame = _frame_sees_point(obs, top)
         result["observed_top_h_mm"] = None if seen is None else round(seen["top_h"] * 1000, 1)
         result["observe_hidden"] = hidden
+        result["top_in_frame"] = bool(top_in_frame)
+        # A short crop that never contained the piece top is an incomplete look,
+        # not a fallen piece. Keep the last believed orientation.
+        if seen is not None and not hidden and not top_in_frame:
+            _, prev_quat = sim.object_pose(tid)
+            quat = tuple(float(v) for v in np.asarray(prev_quat, dtype=float)[:4])
+        else:
+            upright = seen is None or hidden or seen["top_h"] > VERIFY_UPRIGHT_FRAC * height
+            quat = (1.0, 0.0, 0.0, 0.0) if upright else (0.7071068, 0.7071068, 0.0, 0.0)
         sim.believe(tid, [float(est[0]), float(est[1]), surface], quat)
     err = float(np.linalg.norm(est[:2] - gt[:2]))
     result["estimated_position_error_mm"] = err * 1000.0
@@ -1370,7 +1406,7 @@ def verify_piece(sim, cfg: dict, tid: str, square: str) -> dict:
 
 def _verify_piece(sim, cfg: dict, tid: str, square: str) -> dict:
     surface = float(cfg.get("sim", {}).get("board", {}).get("surface_z", 0.02))
-    target = square_to_world(square, cfg, z=surface)
+    target = piece_top_xyz(cfg, tid, square)
     if _reach_observe(sim, cfg, target, tid) is None:
         return {"looked": False}
     obs = capture_wrist(sim)
@@ -1378,16 +1414,32 @@ def _verify_piece(sim, cfg: dict, tid: str, square: str) -> dict:
     if seen is None:
         sim.forget(tid)
         return {"looked": True, "seen": False}
-    height = float((PIECES.get(body_kind(tid) or tid) or {}).get("height", 0.04))
-    upright = seen["top_h"] > VERIFY_UPRIGHT_FRAC * height
+    height = piece_height(tid)
+    top = piece_top_xyz(cfg, tid, square, xy=seen["xy"])
+    top_in_frame = _frame_sees_point(obs, top)
     xy, fitted = seen["xy"], False
-    if upright:
-        fit = fit_upright_xy(obs, cfg, piece_shape(sim, tid), seen["xy"])
-        if fit is not None:
-            xy, fitted = fit["xy"], True
-    quat = (1.0, 0.0, 0.0, 0.0) if upright else (0.7071068, 0.7071068, 0.0, 0.0)
+    if not top_in_frame:
+        # Incomplete crop: keep the last believed orientation.
+        _, prev_quat = sim.object_pose(tid)
+        quat = tuple(float(v) for v in np.asarray(prev_quat, dtype=float)[:4])
+        upright = queen_upright(quat)
+    else:
+        upright = seen["top_h"] > VERIFY_UPRIGHT_FRAC * height
+        if upright:
+            fit = fit_upright_xy(obs, cfg, piece_shape(sim, tid), seen["xy"])
+            if fit is not None:
+                xy, fitted = fit["xy"], True
+        quat = (1.0, 0.0, 0.0, 0.0) if upright else (0.7071068, 0.7071068, 0.0, 0.0)
     sim.believe(tid, [xy[0], xy[1], surface], quat)
-    return {"looked": True, "seen": True, "upright": upright, "top_h_mm": round(seen["top_h"] * 1000, 1), "xy": xy, "fitted": fitted}
+    return {
+        "looked": True,
+        "seen": True,
+        "upright": upright,
+        "top_h_mm": round(seen["top_h"] * 1000, 1),
+        "top_in_frame": bool(top_in_frame),
+        "xy": xy,
+        "fitted": fitted,
+    }
 
 
 VERIFY_UPRIGHT_FRAC = 0.7

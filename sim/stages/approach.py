@@ -1,4 +1,4 @@
-"""Approach stage: plan a collision-free vertical approach, reach pregrasp, re-look, descend to the grasp."""
+"""Approach stage: plan a collision-free vertical approach, reach pregrasp, look at the piece top, descend to the grasp."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import pickup
 from pickup import (
     _drive_arm,
     _grasp_xy_for_roll,
+    _reach_observe,
     _safe_lin,
     _tid,
     _transit_z,
@@ -21,9 +22,11 @@ from pickup import (
     log_state,
     min_jaw_gap,
     open_gripper,
+    piece_top_xyz,
     queen_tilt_deg,
     queen_upright,
 )
+from sensor import wrist_sees_point
 from stages import register
 from stages.types import Fail, Move
 
@@ -427,7 +430,35 @@ def run(m: Move, planner=plan_approach):
         return Fail("approach", result["failure_reason"], "pick")
 
     if use_vision and not sc.get("_from_nest"):
+        # Close look and grasp are different poses. See the piece top, then
+        # return to the pregrasp before descending.
+        top = piece_top_xyz(cfg, tid, source, xy=queen_xyz)
+        look = _reach_observe(sim, cfg, top, tid)
+        if look is None or not wrist_sees_point(sim, top):
+            fail = getattr(sim, "_last_look_fail", None) or {}
+            result["failure_reason"] = "LOOK_FAIL"
+            result["failure_check"] = fail.get("check") or "wrist_sees_point"
+            result["failure_target"] = _xyz(fail.get("target") or top)
+            result["ee_requested"] = result["failure_target"]
+            log_state(sim, "fail_relook", extra={"target": result["failure_target"], "check": result["failure_check"]})
+            return Fail("approach", result["failure_reason"], "pick")
+        log_state(sim, "003_relook", extra={"target": _xyz(look)})
         refined = locate_queen(sim, cfg, result, source)
+        if refined is None or result.get("top_in_frame") is False or not wrist_sees_point(sim, top):
+            result["failure_reason"] = "LOOK_FAIL"
+            result["failure_check"] = "wrist_sees_point"
+            result["failure_target"] = _xyz(top)
+            result["ee_requested"] = result["failure_target"]
+            log_state(sim, "fail_relook", extra={"target": _xyz(top), "check": "wrist_sees_point"})
+            return Fail("approach", result["failure_reason"], "pick")
+        if not _apply_approach(approach):
+            result["failure_reason"] = "IK_NO_SOLUTION"
+            lin = getattr(sim, "_last_lin_fail", None) or getattr(sim, "_last_ik_fail", None) or {}
+            result["failure_check"] = lin.get("check") or "move_ik"
+            result["failure_target"] = _xyz(lin.get("target") or lin.get("ee_requested") or pre)
+            result["ee_requested"] = result["failure_target"]
+            log_state(sim, "fail_pregrasp", extra={"target": result["failure_target"], "check": result["failure_check"]})
+            return Fail("approach", result["failure_reason"], "pick")
         if refined is not None:
             queen_xyz = refined
             # Looked up on the module: the perception_error suite wraps it to inject error.
