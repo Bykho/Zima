@@ -2,9 +2,10 @@
 
 Scan poses are chosen by where the camera looks, not where the gripper is:
 at the high "vertical" IK poses the D405 actually points 27-46 deg below
-horizontal. Candidates come from a joint grid; each keeps every robot geom
+horizontal. Candidates come from joint samples; each keeps every robot geom
 well above the tallest piece, and a greedy cover picks views until every
-square is seen steeply from two of them.
+square is seen steeply from two of them. A cover that still misses a square
+is not returned.
 """
 
 from __future__ import annotations
@@ -30,14 +31,23 @@ VIEW_MAX_M = 0.42
 VIEW_MAX_TILT_DEG = 60.0
 SCAN_GRIPPER = 0.0  # jaws shut: smallest silhouette in the wrist view
 COVER_TARGET = 2
-MAX_VIEWS = 10
+MAX_VIEWS = 24  # safety cap only; a short cover is an error, not a partial return
 PIECE_MIN_CELLS = 12
+SCAN_SEARCH_ROUNDS = 8  # extra sample rounds when the first cover is short
+REFINE_SEEDS = 12
+REFINE_GENS = 40
+REFINE_POP = 64
 BRIGHT_WHITE = 0.5  # mean top luminance: white men ~0.9, black ~0.2
 
 
 SCAN_SAMPLES = 30000
 SCAN_JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")
 TRANSIT_CHECKS = 12
+VIEW_MARGIN_PX = 8
+
+
+class ScanCoverError(RuntimeError):
+    """The wrist scan cannot see every square COVER_TARGET times."""
 
 
 def _samples(sim, n: int = SCAN_SAMPLES, seed: int = 0):
@@ -72,52 +82,249 @@ def _board_box(cfg: dict, margin: float = 0.03) -> tuple[np.ndarray, np.ndarray]
     return lo, hi
 
 
-@probing
-def plan_scan_poses(sim, cfg: dict, camera: str = DEFAULT_CAMERA) -> list[dict[str, float]]:
-    """Greedy set of arm poses whose wrist views cover every square COVER_TARGET times."""
+def _camera_fingerprint(sim, cfg: dict, camera: str = DEFAULT_CAMERA) -> list:
+    """Wrist-camera identity. A reseat or fovy/resolution change must miss the pose cache."""
+    cid = mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_CAMERA, camera)
+    if cid < 0:
+        raise ScanCoverError(f"scan camera {camera!r} is missing")
+    bid = int(sim.model.cam_bodyid[cid])
+    cam_cfg = (cfg or sim.cfg or {}).get("sim", {}).get("camera", {})
+    return [
+        camera,
+        float(sim.model.cam_fovy[cid]),
+        [float(x) for x in sim.model.cam_pos[cid]],
+        [float(x) for x in sim.model.cam_quat[cid]],
+        [float(x) for x in sim.model.body_pos[bid]],
+        [float(x) for x in sim.model.body_quat[bid]],
+        int(cam_cfg.get("width", 320)),
+        int(cam_cfg.get("height", 240)),
+        VIEW_MIN_M,
+        VIEW_MAX_M,
+        VIEW_MARGIN_PX,
+    ]
+
+
+def _board_squares(cfg: dict) -> tuple[list[str], np.ndarray]:
     surface = scene._board(cfg)[3]
     squares = [f"{f}{r}" for f in FILES for r in range(1, 9)]
     pts = np.array([square_to_world(sq, cfg, z=surface + 0.01) for sq in squares], dtype=float)
+    return squares, pts
+
+
+def _view_params(sim, cfg: dict, camera: str) -> tuple[float, int, int, float]:
     cid = mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_CAMERA, camera)
-    cam_cfg = (sim.cfg or {}).get("sim", {}).get("camera", {})
+    cam_cfg = (cfg or sim.cfg or {}).get("sim", {}).get("camera", {})
     w, h = int(cam_cfg.get("width", 320)), int(cam_cfg.get("height", 240))
     fy = 0.5 * h / math.tan(math.radians(float(sim.model.cam_fovy[cid])) / 2.0)
-    geoms = _robot_geoms(sim)
-    lo, hi = _board_box(cfg)
-    cos_tilt = math.cos(math.radians(VIEW_MAX_TILT_DEG))
+    return fy, w, h, math.cos(math.radians(VIEW_MAX_TILT_DEG))
+
+
+def _seen_mask(sim, pts: np.ndarray, fy: float, w: int, h: int, cos_tilt: float, camera: str) -> np.ndarray:
+    """Squares whose planner point is inside this wrist view."""
+    R, t = _mujoco_cv_extrinsics(sim, camera)
+    pc = (pts - t) @ R
+    z = pc[:, 2]
+    u = fy * pc[:, 0] / np.maximum(z, 1e-6) + (w - 1) / 2
+    v = fy * pc[:, 1] / np.maximum(z, 1e-6) + (h - 1) / 2
+    ray = (pts - t) / np.linalg.norm(pts - t, axis=1, keepdims=True)
+    return (
+        (z > VIEW_MIN_M) & (z < min(VIEW_MAX_M, D405_FAR))
+        & (u > VIEW_MARGIN_PX) & (u < w - VIEW_MARGIN_PX)
+        & (v > VIEW_MARGIN_PX) & (v < h - VIEW_MARGIN_PX)
+        & (-ray[:, 2] > cos_tilt)
+    )
+
+
+def _square_view(sim, pt: np.ndarray, fy: float, w: int, h: int, camera: str) -> tuple[float, float, float, float]:
+    R, t = _mujoco_cv_extrinsics(sim, camera)
+    pc = (pt - t) @ R
+    z = float(pc[2])
+    u = float(fy * pc[0] / max(z, 1e-6) + (w - 1) / 2)
+    v = float(fy * pc[1] / max(z, 1e-6) + (h - 1) / 2)
+    ray = (pt - t) / np.linalg.norm(pt - t)
+    return z, u, v, float(-ray[2])
+
+
+def cover_counts(sim, cfg: dict, poses: list[dict[str, float]], camera: str = DEFAULT_CAMERA) -> np.ndarray:
+    """How many of `poses` see each square under the current camera, at the planned joints."""
+    squares, pts = _board_squares(cfg)
+    fy, w, h, cos_tilt = _view_params(sim, cfg, camera)
     snap = sim.qpos()
-    cands: list[tuple[dict, np.ndarray]] = []
+    count = np.zeros(len(squares), dtype=int)
     try:
-        for q in _samples(sim):
+        for q in poses:
             sim.set_qpos({**snap, **q, "gripper": SCAN_GRIPPER}, hold=False)
-            if not _clear(sim, geoms, lo, hi, surface):
-                continue
-            R, t = _mujoco_cv_extrinsics(sim, camera)
-            pc = (pts - t) @ R
-            z = pc[:, 2]
-            u = fy * pc[:, 0] / np.maximum(z, 1e-6) + (w - 1) / 2
-            v = fy * pc[:, 1] / np.maximum(z, 1e-6) + (h - 1) / 2
-            ray = (pts - t) / np.linalg.norm(pts - t, axis=1, keepdims=True)
-            seen = (
-                (z > VIEW_MIN_M) & (z < min(VIEW_MAX_M, D405_FAR))
-                & (u > 8) & (u < w - 8) & (v > 8) & (v < h - 8)
-                & (-ray[:, 2] > cos_tilt)
-            )
-            if seen.sum() >= 4:
-                cands.append((q, seen))
+            count += _seen_mask(sim, pts, fy, w, h, cos_tilt, camera).astype(int)
     finally:
         sim.set_qpos(snap, hold=True)
-    count = np.zeros(len(squares), dtype=int)
+    return count
+
+
+def missing_squares(sim, cfg: dict, poses: list[dict[str, float]], camera: str = DEFAULT_CAMERA) -> list[str]:
+    squares, _ = _board_squares(cfg)
+    count = cover_counts(sim, cfg, poses, camera)
+    return [squares[i] for i in range(len(squares)) if int(count[i]) < COVER_TARGET]
+
+
+def _joint_limits(sim) -> dict[str, np.ndarray]:
+    return {j: np.array(sim.model.jnt_range[sim._joint[j]], dtype=float) for j in SCAN_JOINTS}
+
+
+def _pack(q: dict[str, float]) -> np.ndarray:
+    return np.array([q[j] for j in SCAN_JOINTS], dtype=float)
+
+
+def _unpack(x: np.ndarray) -> dict[str, float]:
+    return {j: float(x[k]) for k, j in enumerate(SCAN_JOINTS)}
+
+
+def _collect_candidates(sim, cfg: dict, camera: str, snap: dict, seed: int, n: int) -> list[tuple[dict, np.ndarray]]:
+    surface = scene._board(cfg)[3]
+    _, pts = _board_squares(cfg)
+    fy, w, h, cos_tilt = _view_params(sim, cfg, camera)
+    geoms = _robot_geoms(sim)
+    lo, hi = _board_box(cfg)
+    cands: list[tuple[dict, np.ndarray]] = []
+    for q in _samples(sim, n=n, seed=seed):
+        sim.set_qpos({**snap, **q, "gripper": SCAN_GRIPPER}, hold=False)
+        if not _clear(sim, geoms, lo, hi, surface):
+            continue
+        seen = _seen_mask(sim, pts, fy, w, h, cos_tilt, camera)
+        if seen.any():
+            cands.append((q, seen))
+    return cands
+
+
+def _greedy_cover_from(
+    cands: list[tuple[dict, np.ndarray]], count: np.ndarray, already: list[dict]
+) -> tuple[list[dict], np.ndarray, list[tuple[dict, np.ndarray]]]:
     chosen: list[dict] = []
-    while len(chosen) < MAX_VIEWS and cands:
+    left = list(cands)
+    count = count.copy()
+    while len(already) + len(chosen) < MAX_VIEWS and left:
         need = count < COVER_TARGET
-        gains = [int((s & need).sum()) for _, s in cands]
+        if not need.any():
+            break
+        gains = [int((s & need).sum()) for _, s in left]
         k = int(np.argmax(gains))
         if gains[k] == 0:
             break
-        q, s = cands.pop(k)
+        q, s = left.pop(k)
         chosen.append(q)
-        count += s
+        count += s.astype(int)
+    return chosen, count, left
+
+
+def _refine_square(sim, cfg: dict, camera: str, snap: dict, square_i: int, seeds: list[dict], rng: np.random.Generator) -> dict | None:
+    """Local search from near views until this square meets the scan visibility test."""
+    surface = scene._board(cfg)[3]
+    _, pts = _board_squares(cfg)
+    fy, w, h, cos_tilt = _view_params(sim, cfg, camera)
+    geoms = _robot_geoms(sim)
+    lo, hi = _board_box(cfg)
+    lim = _joint_limits(sim)
+    lo_j = np.array([lim[j][0] for j in SCAN_JOINTS])
+    hi_j = np.array([lim[j][1] for j in SCAN_JOINTS])
+    pt = pts[square_i]
+
+    def evaluate(x: np.ndarray) -> tuple[bool, tuple, dict]:
+        q = _unpack(x)
+        sim.set_qpos({**snap, **q, "gripper": SCAN_GRIPPER}, hold=False)
+        clear = _clear(sim, geoms, lo, hi, surface)
+        z, u, v, tilt = _square_view(sim, pt, fy, w, h, camera)
+        seen = (
+            clear and z > VIEW_MIN_M and z < min(VIEW_MAX_M, D405_FAR)
+            and VIEW_MARGIN_PX < u < w - VIEW_MARGIN_PX
+            and VIEW_MARGIN_PX < v < h - VIEW_MARGIN_PX
+            and tilt > cos_tilt
+        )
+        du = 0.0 if VIEW_MARGIN_PX < u < w - VIEW_MARGIN_PX else min(abs(u - VIEW_MARGIN_PX), abs(u - (w - VIEW_MARGIN_PX)))
+        dv = 0.0 if VIEW_MARGIN_PX < v < h - VIEW_MARGIN_PX else min(abs(v - VIEW_MARGIN_PX), abs(v - (h - VIEW_MARGIN_PX)))
+        score = (1 if clear else 0, 1 if z > VIEW_MIN_M else 0, 1 if tilt > cos_tilt else 0, -(du + dv), z)
+        return seen, score, q
+
+    for seed_q in seeds:
+        mean = _pack(seed_q)
+        std = np.full(len(SCAN_JOINTS), 0.25)
+        for _ in range(REFINE_GENS):
+            pop: list[tuple[tuple, np.ndarray]] = []
+            for _k in range(REFINE_POP):
+                x = np.clip(mean + rng.normal(0.0, std), lo_j, hi_j)
+                seen, score, q = evaluate(x)
+                if seen:
+                    return q
+                pop.append((score, x))
+            pop.sort(key=lambda row: row[0], reverse=True)
+            elite = np.stack([row[1] for row in pop[: max(8, REFINE_POP // 8)]])
+            mean = elite.mean(axis=0)
+            std = np.maximum(elite.std(axis=0), 0.02)
+    return None
+
+
+def _near_seeds(sim, cfg: dict, camera: str, snap: dict, square_i: int, seed: int, n: int) -> list[dict]:
+    """Clear poses where the square is close to a legal scan view."""
+    surface = scene._board(cfg)[3]
+    _, pts = _board_squares(cfg)
+    fy, w, h, _ = _view_params(sim, cfg, camera)
+    geoms = _robot_geoms(sim)
+    lo, hi = _board_box(cfg)
+    pt = pts[square_i]
+    found: list[tuple[float, dict]] = []
+    for q in _samples(sim, n=n, seed=seed):
+        sim.set_qpos({**snap, **q, "gripper": SCAN_GRIPPER}, hold=False)
+        if not _clear(sim, geoms, lo, hi, surface):
+            continue
+        z, u, v, tilt = _square_view(sim, pt, fy, w, h, camera)
+        if z > 0.09 and -50 <= u < w + 50 and -50 <= v < h + 50 and tilt > 0.3:
+            found.append((z, q))
+    found.sort(key=lambda row: row[0], reverse=True)
+    return [q for _, q in found[:REFINE_SEEDS]]
+
+
+@probing
+def plan_scan_poses(sim, cfg: dict, camera: str = DEFAULT_CAMERA) -> list[dict[str, float]]:
+    """Arm poses whose wrist views cover every square COVER_TARGET times, or ScanCoverError."""
+    squares, _ = _board_squares(cfg)
+    snap = sim.qpos()
+    pool: list[tuple[dict, np.ndarray]] = []
+    chosen: list[dict] = []
+    count = np.zeros(len(squares), dtype=int)
+    try:
+        for round_i in range(SCAN_SEARCH_ROUNDS):
+            pool.extend(_collect_candidates(sim, cfg, camera, snap, seed=round_i, n=SCAN_SAMPLES))
+            added, count, pool = _greedy_cover_from(pool, count, chosen)
+            chosen.extend(added)
+            if np.all(count >= COVER_TARGET):
+                break
+            rng = np.random.default_rng(100 + round_i)
+            for i, sq_count in enumerate(count):
+                if int(sq_count) >= COVER_TARGET:
+                    continue
+                seeds = _near_seeds(sim, cfg, camera, snap, i, seed=1000 + 17 * round_i + i, n=SCAN_SAMPLES)
+                for _need in range(COVER_TARGET - int(sq_count)):
+                    q = _refine_square(sim, cfg, camera, snap, i, seeds, rng)
+                    if q is None:
+                        break
+                    sim.set_qpos({**snap, **q, "gripper": SCAN_GRIPPER}, hold=False)
+                    fy, w, h, cos_tilt = _view_params(sim, cfg, camera)
+                    _, pts = _board_squares(cfg)
+                    seen = _seen_mask(sim, pts, fy, w, h, cos_tilt, camera)
+                    if seen[i]:
+                        chosen.append(q)
+                        count += seen.astype(int)
+                        seeds = [s for s in seeds if any(abs(s[j] - q[j]) > 1e-6 for j in SCAN_JOINTS)]
+            if np.all(count >= COVER_TARGET):
+                break
+        if not np.all(count >= COVER_TARGET):
+            missed = [squares[i] for i in range(len(squares)) if int(count[i]) < COVER_TARGET]
+            raise ScanCoverError(
+                f"scan cover misses {missed} under the current wrist camera "
+                f"(need {COVER_TARGET} views each)"
+            )
+        if len(chosen) > MAX_VIEWS:
+            raise ScanCoverError(f"scan cover needs {len(chosen)} views, cap is {MAX_VIEWS}")
+    finally:
+        sim.set_qpos(snap, hold=True)
     return _tour(sim, cfg, snap, chosen)
 
 
@@ -163,26 +370,42 @@ _POSE_CACHE: dict[str, list[dict]] = {}
 POSE_FILE = Path(__file__).resolve().parents[1] / "data" / "scan_poses.json"
 
 
-def _pose_key(cfg: dict) -> str:
+def _pose_key(sim, cfg: dict, camera: str = DEFAULT_CAMERA) -> str:
     b = cfg.get("sim", {}).get("board", {})
     parts = [b.get("origin", []), b.get("square_size"), b.get("yaw", 0.0), b.get("surface_z"),
              cfg.get("sim", {}).get("arm_base_position", []), SCAN_CLEAR_M, VIEW_MIN_M, VIEW_MAX_TILT_DEG, SCAN_SAMPLES,
-             SCAN_GRIPPER]
+             SCAN_GRIPPER, COVER_TARGET, _camera_fingerprint(sim, cfg, camera)]
     return json.dumps(parts)
 
 
-def scan_poses(sim, cfg: dict) -> list[dict[str, float]]:
-    """Planned scan poses for this board/arm layout; planned once, then read from data/scan_poses.json."""
-    key = _pose_key(cfg)
+@probing
+def scan_poses(sim, cfg: dict, camera: str = DEFAULT_CAMERA) -> list[dict[str, float]]:
+    """Scan poses for this board, arm, and wrist camera. Cached poses that miss a square are replanned."""
+    key = _pose_key(sim, cfg, camera)
     if key in _POSE_CACHE:
-        return _POSE_CACHE[key]
+        poses = _POSE_CACHE[key]
+        missed = missing_squares(sim, cfg, poses, camera)
+        if not missed:
+            return poses
     disk = json.loads(POSE_FILE.read_text()) if POSE_FILE.exists() else {}
-    if key not in disk:
-        disk[key] = plan_scan_poses(sim, cfg)
+    poses = disk.get(key)
+    if poses is not None:
+        missed = missing_squares(sim, cfg, poses, camera)
+        if missed:
+            poses = None
+    if poses is None:
+        poses = plan_scan_poses(sim, cfg, camera)
+        missed = missing_squares(sim, cfg, poses, camera)
+        if missed:
+            raise ScanCoverError(f"planned scan cover still misses {missed}")
+        disk[key] = poses
         POSE_FILE.parent.mkdir(parents=True, exist_ok=True)
         POSE_FILE.write_text(json.dumps(disk, indent=1))
-    _POSE_CACHE[key] = disk[key]
-    return disk[key]
+    missed = missing_squares(sim, cfg, poses, camera)
+    if missed:
+        raise ScanCoverError(f"cached scan poses miss {missed} under the current wrist camera")
+    _POSE_CACHE[key] = poses
+    return poses
 
 
 @dataclass
@@ -253,12 +476,23 @@ def scan_board(sim, cfg: dict, duration: float = 0.6, physics: bool = True) -> S
     cnt = np.zeros(hm.shape, dtype=np.int32)
     views = 0
     geoms = arm_geoms(sim)
-    for q in scan_poses(sim, cfg):
+    poses = scan_poses(sim, cfg)
+    missed = missing_squares(sim, cfg, poses)
+    if missed:
+        raise ScanCoverError(f"refusing to scan: poses miss {missed} under the current wrist camera")
+    squares, board_pts = _board_squares(cfg)
+    fy, w, h, cos_tilt = _view_params(sim, cfg, DEFAULT_CAMERA)
+    actual = np.zeros(len(squares), dtype=int)
+    for q in poses:
         move_qpos(sim, {**q, "gripper": SCAN_GRIPPER}, duration=duration, physics=physics)
+        actual += _seen_mask(sim, board_pts, fy, w, h, cos_tilt, DEFAULT_CAMERA).astype(int)
         pts, lum = _observe(sim, capture(sim), geoms)
         scene.integrate_points(hm, pts)
         _fuse_brightness(hm, acc, cnt, pts, lum)
         views += 1
+    unseen = [squares[i] for i in range(len(squares)) if int(actual[i]) < 1]
+    if unseen:
+        raise ScanCoverError(f"scan reached poses that never saw {unseen}")
     bright = np.where(cnt > 0, acc / np.maximum(cnt, 1), np.nan)
     out = Scan(hm=hm, bright=bright, views=views)
     out.pieces = detect_pieces(out, cfg)
