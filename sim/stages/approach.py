@@ -12,10 +12,12 @@ import pickup
 from pickup import (
     _drive_arm,
     _grasp_xy_for_roll,
+    _pitch_path,
     _reach_observe,
     _safe_lin,
     _tid,
     _transit_z,
+    _vertical_wrist,
     _xyz,
     bystander_contact,
     locate_queen,
@@ -470,6 +472,12 @@ def run(m: Move, planner=plan_approach):
                 descend_path = approach.get("path_q")
                 pickup_clear = bool(clutter) or approach["n_wp"] > 1
                 result["approach_plan"] = {k: approach.get(k) for k in _plan_keys}
+        # The look can leave the wrist pitched. Restore the vertical pinch
+        # before moving to the grasp.
+        vert = _vertical_wrist(sim, [plan_xy[0], plan_xy[1], surface + grasp_z])
+        if vert is not None and abs(float(vert["wrist_flex"]) - float(sim.qpos()["wrist_flex"])) >= 1e-3:
+            path = _pitch_path(sim, float(vert["wrist_flex"]), 8)
+            _drive_arm(sim, path, float(sim.qpos()["gripper"]), duration=0.5)
 
     if not _apply_approach(approach):
         result["failure_reason"] = "IK_NO_SOLUTION"
