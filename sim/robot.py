@@ -23,6 +23,7 @@ from mj import JOINT_NAMES, Sim
 HIDE_Z = -1.0
 EE_SITE = "gripperframe"
 GRIP_LOAD_HELD = 0.08  # |gripper effort| while squeezing (relaxed pawn carry ~0.2); empty close reads ~0.003
+MIN_OPEN_RAD = 0.12  # narrowest aperture an open hand is ever told to hold; a close goes below it
 GRIP_STILL_RADS = 0.03  # jaw speed below this with closing load = stalled on a piece
 GRIP_STILL_READS = 3  # consecutive still reads before the close is over
 GRIP_SETTLE_STEPS = 60  # give up waiting after this many steps (0.3 s)
@@ -79,7 +80,13 @@ def open_robot(world: Sim, wall: str = "cheat"):
 
 
 def jaw_squeezing(sim) -> bool:
-    """Gripper stalled on something: closing effort with the jaw at rest (servo load + speed)."""
+    """Told to close and stalled on something: closing effort with the jaw at rest (command + servo load + speed).
+
+    An open jaw pushed into the board loads the servo the same way, so load
+    alone is not a grip: the command must be tighter than any open aperture.
+    """
+    if float(sim.data.ctrl[sim._act["gripper"]]) >= MIN_OPEN_RAD:
+        return False
     load = float(sim.actuator_forces()[sim._act["gripper"]])
     return load < -GRIP_LOAD_HELD and abs(sim.qvel()["gripper"]) < GRIP_STILL_RADS
 
