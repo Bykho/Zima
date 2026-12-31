@@ -399,6 +399,7 @@ def play_move(sim, cfg: dict, text: str) -> dict:
             dumped["captured"] = captured
             dumped["occupancy"] = occupancy_text(sim, cfg)
             dumped["failure_stage"] = dumped.get("failure_stage") or "capture"
+            sim._moved_squares = set(getattr(sim, "_moved_squares", set()) or ()) | {src, dst}
             return dumped
         capture_snap = dumped.get("capture_snap")
         parked = dumped.get("parked") or []
@@ -430,6 +431,15 @@ def play_move(sim, cfg: dict, text: str) -> dict:
             result["failure_reason"] = "RESTACK_FAIL"
     if not result.get("success") and capture_snap:
         _restore_capture(sim, cfg, dst, capture_snap)
+    moved = {src, dst}
+    for entry in result.get("unstack") or []:
+        moved.update(sq for sq in (entry.get("home"), entry.get("park")) if sq)
+    for entry in result.get("capture_restack") or []:
+        moved.update(sq for sq in (entry.get("home"), entry.get("park")) if sq)
+    if parked:
+        for frame in parked:
+            moved.update(sq for sq in (frame.get("home"), frame.get("park")) if sq)
+    sim._moved_squares = set(getattr(sim, "_moved_squares", set()) or ()) | moved
     result["source"] = src
     result["dest"] = dst
     result["piece"] = kind

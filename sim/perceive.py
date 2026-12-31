@@ -72,27 +72,43 @@ def classify_board(sim, cfg: dict, board: scan.Scan) -> list[dict]:
     return out
 
 
-def perceive_board(sim, cfg: dict, refine: bool = True) -> dict:
-    """Scan, classify, and write the result into the belief. Arm ends at the last scan pose."""
+def perceive_board(sim, cfg: dict, refine: bool = True, full: bool = False) -> dict:
+    """Scan, classify, and write the result into the belief. Arm ends at the last scan pose.
+
+    The first look sweeps the board. A later look revisits only squares where a
+    piece moved, unless the caller asks for a full sweep.
+    """
     diag.emit("scan_start", sim)
-    out = _perceive_board(sim, cfg, refine)
+    out = _perceive_board(sim, cfg, refine, full=full)
     diag.emit("scan_end", sim)
     return out
 
 
-def _perceive_board(sim, cfg: dict, refine: bool) -> dict:
+def _perceive_board(sim, cfg: dict, refine: bool, full: bool = False) -> dict:
     from pickup import _js_raise_ee
 
-    _js_raise_ee(sim, z_min=0.14)
-    board = scan.scan_board(sim, cfg)
+    prior = getattr(sim, "_board_scan", None)
+    moved = sorted(getattr(sim, "_moved_squares", set()) or [])
+    if full or prior is None:
+        _js_raise_ee(sim, z_min=0.14)
+        board = scan.scan_board(sim, cfg)
+    elif not moved:
+        board = prior
+    else:
+        _js_raise_ee(sim, z_min=0.14)
+        board = scan.scan_squares(sim, cfg, moved, prior)
     pieces = classify_board(sim, cfg, board)
     unsure = [p for p in pieces if p["seen"] < LOOK_AGAIN_SEEN or p["margin"] < LOOK_AGAIN_MARGIN_M]
+    if prior is not None and not full:
+        unsure = [p for p in unsure if p.get("square") in set(moved)]
     looked = 0
     if refine and unsure:
         looked = look_again(sim, cfg, board, unsure)
         board.pieces = scan.detect_pieces(board, cfg)
         pieces = classify_board(sim, cfg, board)
     assigned = associate(sim, cfg, pieces)
+    sim._board_scan = board
+    sim._moved_squares = set()
     return {"pieces": pieces, "assigned": assigned, "views": board.views, "looked": looked, "scan": board}
 
 

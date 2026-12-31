@@ -851,7 +851,7 @@ def _reperceive(sim: Sim, cfg: dict, tid: str, near: str | None) -> str | None:
     near = square_of_body(sim, cfg, tid) or near
     if near and verify_piece(sim, cfg, tid, near).get("seen"):
         return square_of_body(sim, cfg, tid)
-    stages.resolve(cfg)["board_observe"].scan(sim, cfg)
+    stages.resolve(cfg)["board_observe"].scan(sim, cfg, full=True)
     return square_of_body(sim, cfg, tid) if tid in sim.known else None
 
 
@@ -1003,7 +1003,7 @@ def _retry_policy(sim: Sim, cfg: dict, sc: dict, failed: dict, tid: str, surface
             if again is not None:
                 return again
         if _perceiving(sim) and tid not in sim.known:
-            stages.resolve(cfg)["board_observe"].scan(sim, cfg)
+            stages.resolve(cfg)["board_observe"].scan(sim, cfg, full=True)
             if tid not in sim.known:
                 failed["failure_reason"] = "PIECE_LOST"
                 failed["failure_stage"] = "place"

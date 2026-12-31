@@ -2,8 +2,8 @@
 
 2.5D because the only sensor (wrist D405) looks down: each cell keeps the
 highest surface seen above the board plane. Cells no view has covered stay
-unknown and read as tall, so an unseen gap never looks free. One scan builds
-one map; a later scan replaces it rather than max-merging into a stale one.
+unknown and read as tall, so an unseen gap never looks free. The first scan
+builds the map. A later look replaces only the squares where a piece moved.
 
 Built from RgbdObservation only. `truth_heightmap` ray-casts the simulator
 to score the estimate and must not feed control.
