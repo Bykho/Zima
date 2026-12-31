@@ -1358,8 +1358,10 @@ def locate_queen(sim: Sim, cfg: dict, result: dict, square: str) -> np.ndarray |
 
     An upright piece whose top is in frame is placed by its shape fit; without
     a good fit the mean of the visible points stands, as in `_verify_piece`.
+    `result["shape_fitted"]` says which one this look gave.
     """
     tid = _tid(sim)
+    result["shape_fitted"] = False
     obs = capture_wrist(sim)
     est = estimate_target_pose(obs, cfg, square)
     if est is None:
@@ -1386,6 +1388,8 @@ def locate_queen(sim: Sim, cfg: dict, result: dict, square: str) -> np.ndarray |
                 fit = fit_upright_xy(obs, cfg, piece_shape(sim, tid), est[:2])
                 if fit is not None:
                     est = np.array([*fit["xy"], surface], dtype=np.float64)
+                    # Upright is assumed, not measured, when the hand is in the way.
+                    result["shape_fitted"] = seen is not None and not hidden
         sim.believe(tid, [float(est[0]), float(est[1]), surface], quat)
     result["queen_estimated_xyz"] = est[:3].tolist()
     if not getattr(sim, "quiet", False):
