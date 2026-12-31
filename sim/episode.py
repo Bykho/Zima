@@ -446,6 +446,8 @@ def play_move(sim, cfg: dict, text: str) -> dict:
 def _failure_stage(result: dict) -> str:
     if result.get("unstack") and any(not e.get("ok", True) for e in result["unstack"]):
         return "unstack"
+    if result.get("fail_stage"):
+        return result["fail_stage"]
     reason = result.get("failure_reason") or ""
     if reason in ("PERCEPTION_FAIL", "PERCEPTION_FAILURE"):
         return "perception"

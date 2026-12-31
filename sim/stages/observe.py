@@ -20,6 +20,19 @@ from squares import nest_xyz, square_to_world
 from stages import register
 from stages.types import Fail, Move
 
+_IK_LOOK_CHECKS = {"pose_reaches", "solve_ik", "move_ik"}
+
+
+def _record_look_fail(sim, result: dict, fallback) -> None:
+    """Name the look check that failed and the target it tried. IK only if IK failed."""
+    fail = getattr(sim, "_last_look_fail", None) or {}
+    check = fail.get("check") or "_reach_observe"
+    target = fail.get("target") or fallback
+    result["failure_check"] = check
+    result["failure_target"] = _xyz(target)
+    result["ee_requested"] = result["failure_target"]
+    result["failure_reason"] = "IK_NO_SOLUTION" if check in _IK_LOOK_CHECKS else "LOOK_FAIL"
+
 
 def _placed(sim, cfg: dict, tid: str, dest: str, dest_xy, surface: float, off_board: bool, xy_tol: float) -> tuple[bool, float | None]:
     """Is the released piece where it should be, and how far off is it (mm)? The wrist camera judges when perceiving."""
@@ -51,16 +64,17 @@ def locate(m: Move):
         prior = square_to_world(source, cfg, z=surface)
         look = _reach_observe(sim, cfg, prior, tid)
         if look is None:
-            result["failure_reason"] = "IK_NO_SOLUTION"
-            result["ee_requested"] = _xyz(prior)
-            log_state(sim, "fail_observe", extra={"target": result["ee_requested"]})
+            _record_look_fail(sim, result, prior)
+            log_state(sim, "fail_observe", extra={"target": result["failure_target"], "check": result["failure_check"]})
             return Fail("observe", result["failure_reason"], "pick")
         log_state(sim, "002_observe", extra={"target": _xyz(look)})
         queen_xyz = locate_queen(sim, cfg, result, source)
         if queen_xyz is None and tid not in sim.known:
             result["failure_reason"] = "PERCEPTION_FAIL"
             result["queen_detected"] = False
-            log_state(sim, "fail_observe", extra={"target": _xyz(prior), "seen": False})
+            result["failure_check"] = "locate_queen"
+            result["failure_target"] = _xyz(prior)
+            log_state(sim, "fail_observe", extra={"target": _xyz(prior), "seen": False, "check": "locate_queen"})
             return Fail("observe", result["failure_reason"])
         if queen_xyz is None:
             # Commanded square is already the prior. Empty cloud on rank 8
@@ -74,9 +88,8 @@ def locate(m: Move):
         queen_xyz, _ = sim.object_pose(tid)
         observe = _reach_observe(sim, cfg, queen_xyz, tid)
         if observe is None:
-            result["failure_reason"] = "IK_NO_SOLUTION"
-            result["ee_requested"] = _xyz(queen_xyz)
-            log_state(sim, "fail_observe", extra={"target": result["ee_requested"]})
+            _record_look_fail(sim, result, queen_xyz)
+            log_state(sim, "fail_observe", extra={"target": result["failure_target"], "check": result["failure_check"]})
             return Fail("observe", result["failure_reason"], "pick")
         log_state(sim, "002_observe", extra={"target": _xyz(observe)})
         queen_xyz, _ = sim.object_pose(tid)
@@ -98,6 +111,8 @@ def confirm(m: Move):
 
     if not result["placement_success"]:
         result["failure_reason"] = "RELEASE_FAILURE" if still_held else "PLACEMENT_POSITION_ERROR"
+        result["failure_check"] = "grasp_acquired" if still_held else "_placed"
+        result["failure_target"] = _xyz(square_to_world(dest, cfg, z=surface))
         return Fail("confirm", result["failure_reason"], "place")
 
 

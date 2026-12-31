@@ -346,6 +346,7 @@ def reachable_approaches(
     reset=None,
     accept=None,
     upright: bool = False,
+    report: dict | None = None,
     **ik_kwargs,
 ) -> list[list[float]]:
     """Candidates that IK, and from which `goal` still IKs, in caller order.
@@ -356,13 +357,18 @@ def reachable_approaches(
     """
     with sim.probe():
         return _reachable_approaches(
-            sim, candidates, goal, lock_joints, max_err, reset, accept, upright, ik_kwargs
+            sim, candidates, goal, lock_joints, max_err, reset, accept, upright, ik_kwargs, report
         )
 
 
-def _reachable_approaches(sim, candidates, goal, lock_joints, max_err, reset, accept, upright, ik_kwargs):
+def _reachable_approaches(sim, candidates, goal, lock_joints, max_err, reset, accept, upright, ik_kwargs, report=None):
     snap = sim.qpos()
     hits: list[list[float]] = []
+    if report is not None:
+        report.setdefault("ik_reject", 0)
+        report.setdefault("goal_reject", 0)
+        report.setdefault("accept_reject", 0)
+        report.setdefault("ik_hits", 0)
     try:
         for raw in candidates:
             cand = [float(raw[0]), float(raw[1]), float(raw[2])]
@@ -374,13 +380,29 @@ def _reachable_approaches(sim, candidates, goal, lock_joints, max_err, reset, ac
                 sim, cand, lock_joints=lock_joints, max_err=max_err,
                 restore=False, upright=upright, **ik_kwargs,
             ):
+                if report is not None:
+                    report["ik_reject"] += 1
+                    report["last_ik_target"] = cand
+                    report["last_check"] = "pose_reaches"
+                    report["last_target"] = cand
                 continue
+            if report is not None:
+                report["ik_hits"] += 1
             if goal is not None and not pose_reaches(
                 sim, goal, lock_joints=lock_joints, max_err=max_err,
                 restore=False, upright=upright, **ik_kwargs,
             ):
+                if report is not None:
+                    report["goal_reject"] += 1
+                    report["last_check"] = "pose_reaches"
+                    report["last_target"] = [float(goal[0]), float(goal[1]), float(goal[2])]
                 continue
             if accept is not None and not accept(cand):
+                if report is not None:
+                    report["accept_reject"] += 1
+                    report["last_accept_target"] = cand
+                    report["last_check"] = "wrist_sees_point"
+                    report["last_target"] = cand
                 continue
             hits.append(cand)
         return hits

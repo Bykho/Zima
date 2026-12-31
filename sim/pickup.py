@@ -52,7 +52,7 @@ from clearance import (
 from perception import estimate_target_pose, observe_piece
 from piece_fit import fit_upright_xy, piece_shape
 from sensor import capture as capture_wrist, robot_blocks_view, wrist_sees_point
-from stages.types import Move, Retry, Stop
+from stages.types import Fail, Move, Retry, Stop
 from squares import bowl_xyz, jitter_near_square, nest_xyz, square_to_world
 from metrics import annotate_episode
 from scenario import PIECE_BODIES, PIECES, STARTING_AT, body_kind
@@ -259,10 +259,12 @@ def _chain_ik_ok(
     try:
         for wp in wps:
             if not solve_ik(sim, wp, lock_joints=lock_joints, ori_weight=ori_weight):
+                sim._last_chain_fail = {"check": "solve_ik", "target": [float(wp[0]), float(wp[1]), float(wp[2])]}
                 return False
             if obstacles:
                 pieces = [n for n in obstacles if n not in skip and n != "board"]
                 if pieces and neighbor_approach_gap(sim, pieces) < margin:
+                    sim._last_chain_fail = {"check": "clearance", "target": [float(wp[0]), float(wp[1]), float(wp[2])]}
                     return False
         return True
     finally:
@@ -335,12 +337,30 @@ def _safe_lin(
             raw = _line_wps(cur, g, n_wp)
             wps = [_floor_wp(wp, cfg) for wp in raw] if xy > 0.02 else raw
             if not _chain_ik_ok(sim, wps, use_lock, obstacles=obstacles, skip=sk):
+                chain = getattr(sim, "_last_chain_fail", None) or {}
+                sim._last_lin_fail = {
+                    "check": chain.get("check") or "_chain_ik_ok",
+                    "target": chain.get("target") or dest,
+                }
                 continue
             if _follow_wps(sim, wps, dur, use_lock):
                 return True
+            fail = getattr(sim, "_last_ik_fail", None) or {}
+            sim._last_lin_fail = {
+                "check": "move_ik",
+                "target": fail.get("ee_requested") or dest,
+            }
         cur, _ = sim.site_pose(EE_SITE)
         if float(np.hypot(dest[0] - cur[0], dest[1] - cur[1])) < 0.015:
-            return move_lin(sim, dest, duration=dur, physics=True, n_wp=n_wp, lock_joints=use_lock)
+            ok = move_lin(sim, dest, duration=dur, physics=True, n_wp=n_wp, lock_joints=use_lock)
+            if not ok:
+                fail = getattr(sim, "_last_ik_fail", None) or {}
+                sim._last_lin_fail = {
+                    "check": "move_ik",
+                    "target": fail.get("ee_requested") or dest,
+                }
+            return ok
+        sim._last_lin_fail = getattr(sim, "_last_lin_fail", None) or {"check": "_safe_lin", "target": dest}
         return False
 
     for i, (pt, sk, lock_wrist) in enumerate(cleaned):
@@ -352,6 +372,10 @@ def _safe_lin(
             out = _outward_xy(start[:2], cfg, 0.04)
             if _run([float(out[0]), float(out[1]), float(pt[2])], sk, True, dt):
                 continue
+        sim._last_lin_fail = getattr(sim, "_last_lin_fail", None) or {
+            "check": "_safe_lin",
+            "target": [float(goal[0]), float(goal[1]), float(goal[2])],
+        }
         return False
     return True
 
@@ -1098,7 +1122,7 @@ def ray_approach_candidates(
     return _unique_xyz(cands)
 
 
-def find_observe_poses(sim: Sim, cfg: dict, target_xyz) -> list[list[float]]:
+def find_observe_poses(sim: Sim, cfg: dict, target_xyz, report: dict | None = None) -> list[list[float]]:
     """Reachable wrist poses that still see target_xyz, safest first."""
     p = pickup_cfg(cfg)
     board = cfg["sim"]["board"]
@@ -1118,6 +1142,7 @@ def find_observe_poses(sim: Sim, cfg: dict, target_xyz) -> list[list[float]]:
         reset=lambda: _reset_ik_seed(sim, cfg),
         upright=True,
         accept=lambda _c: wrist_sees_point(sim, target),
+        report=report,
     )
 
 
@@ -1129,31 +1154,75 @@ def _own_hand_hides(sim: Sim, target_xyz) -> bool:
     return any(robot_blocks_view(sim, p, _robot_bid_array(sim)) for p in (base, top))
 
 
+def _look_fail_from_report(report: dict, target_xyz) -> dict:
+    """Which observe-pose check rejected every candidate, and the last target tried."""
+    if report.get("accept_reject") and report.get("ik_hits"):
+        return {
+            "check": "wrist_sees_point",
+            "target": list(report.get("last_accept_target") or report.get("last_target") or target_xyz),
+        }
+    if report.get("ik_reject") or report.get("goal_reject"):
+        return {
+            "check": "pose_reaches",
+            "target": list(report.get("last_target") or report.get("last_ik_target") or target_xyz),
+        }
+    return {"check": "find_observe_poses", "target": [float(v) for v in np.asarray(target_xyz, dtype=float)[:3]]}
+
+
 def _reach_observe(sim: Sim, cfg: dict, target_xyz, tid: str) -> list[float] | None:
     """Move to a wrist pose that sees target_xyz. Raise or reseeds if stuck."""
     lock = ("wrist_flex", "wrist_roll")
     obstacles = obstacle_bodies(sim, skip={tid})
+    sim._last_look_fail = None
 
     def _try(looks, duration: float) -> list[float] | None:
         hidden = None
+        last_look = None
         for look in looks:
+            last_look = look
             if _safe_lin(sim, look, cfg, lock, obstacles=obstacles, skip={tid}, duration=duration):
                 if not _own_hand_hides(sim, target_xyz):
                     return look
                 hidden = hidden or look
+                sim._last_look_fail = {"check": "_own_hand_hides", "target": list(look)}
         if hidden is not None and _safe_lin(sim, hidden, cfg, lock, obstacles=obstacles, skip={tid}, duration=duration):
             return hidden
+        if looks:
+            lin = getattr(sim, "_last_lin_fail", None) or {}
+            sim._last_look_fail = {
+                "check": lin.get("check") or "_safe_lin",
+                "target": list(lin.get("target") or last_look or target_xyz),
+            }
         return None
 
-    hit = _try(find_observe_poses(sim, cfg, target_xyz), 0.8)
+    def _attempt(duration: float) -> list[float] | None:
+        report: dict = {}
+        looks = find_observe_poses(sim, cfg, target_xyz, report=report)
+        hit = _try(looks, duration)
+        if hit is not None:
+            sim._last_look_fail = None
+            return hit
+        if not looks:
+            sim._last_look_fail = _look_fail_from_report(report, target_xyz)
+        return None
+
+    hit = _attempt(0.8)
     if hit is not None:
         return hit
     _js_raise_ee(sim, z_min=0.12)
-    hit = _try(find_observe_poses(sim, cfg, target_xyz), 0.8)
+    hit = _attempt(0.8)
     if hit is not None:
         return hit
     seed_vertical(sim, cfg)
-    return _try(find_observe_poses(sim, cfg, target_xyz), 0.9)
+    report = {}
+    looks = find_observe_poses(sim, cfg, target_xyz, report=report)
+    hit = _try(looks, 0.9)
+    if hit is not None:
+        sim._last_look_fail = None
+        return hit
+    if not looks:
+        sim._last_look_fail = _look_fail_from_report(report, target_xyz)
+    return None
 
 
 def find_pregrasp_poses(sim: Sim, cfg: dict, grasp_xy) -> list[list[float]]:
@@ -1581,6 +1650,8 @@ def execute_move(sim: Sim, cfg: dict, spawn_xy=None, scenario: dict | None = Non
             result["success"] = True
             result["failure_reason"] = None
             return _done()
+        if isinstance(out, Fail):
+            result["fail_stage"] = out.stage
         nxt = _retry_policy(sim, cfg, sc, result, tid, surface, release_open, out.retry) if out.retry else None
         if nxt is None:
             return _done()
