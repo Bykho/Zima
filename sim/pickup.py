@@ -1354,7 +1354,11 @@ def _frame_sees_point(obs, xyz) -> bool:
 
 
 def locate_queen(sim: Sim, cfg: dict, result: dict, square: str) -> np.ndarray | None:
-    """RGB-D estimate from the wrist sensor."""
+    """RGB-D estimate from the wrist sensor.
+
+    An upright piece whose top is in frame is placed by its shape fit; without
+    a good fit the mean of the visible points stands, as in `_verify_piece`.
+    """
     tid = _tid(sim)
     obs = capture_wrist(sim)
     est = estimate_target_pose(obs, cfg, square)
@@ -1378,6 +1382,10 @@ def locate_queen(sim: Sim, cfg: dict, result: dict, square: str) -> np.ndarray |
         else:
             upright = seen is None or hidden or seen["top_h"] > VERIFY_UPRIGHT_FRAC * height
             quat = (1.0, 0.0, 0.0, 0.0) if upright else (0.7071068, 0.7071068, 0.0, 0.0)
+            if upright and top_in_frame:
+                fit = fit_upright_xy(obs, cfg, piece_shape(sim, tid), est[:2])
+                if fit is not None:
+                    est = np.array([*fit["xy"], surface], dtype=np.float64)
         sim.believe(tid, [float(est[0]), float(est[1]), surface], quat)
     result["queen_estimated_xyz"] = est[:3].tolist()
     if not getattr(sim, "quiet", False):
