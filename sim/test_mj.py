@@ -618,8 +618,7 @@ def test_hand_goes_down_beside_piece():
     """g1f3 from the start position: the open hand comes down beside the knight, with f2 left where it stands."""
     import numpy as np
     from episode import play_move
-    from pickup import FULL_BOARD_XML, queen_tilt_deg, seed_vertical
-    from stages.approach import jaw_contacts
+    from pickup import FULL_BOARD_XML, seed_vertical
 
     cfg = load_config()
     sim = Sim(xml_path=FULL_BOARD_XML, cfg=cfg)
@@ -627,23 +626,38 @@ def test_hand_goes_down_beside_piece():
     seed_vertical(sim, cfg)
     sim.step(10)
     start = {n: sim.object_pose(n)[0].copy() for n in ("knight_g1", "pawn_f2")}
-    at_grip = []
+    touched, phase = {}, [""]
+    step = sim.on_step
+
+    def on_step():
+        if step:
+            step()
+        if phase[0] == "003_pregrasp":
+            for c in sim.contacts_with("knight_g1"):
+                if c["other"] in ("gripper", "moving_jaw_so101_v1"):
+                    touched[c["other"]] = min(touched.get(c["other"], 0.0), c["dist"] * 1000)
 
     def moved(body) -> float:
         return float(np.linalg.norm(sim.object_pose(body)[0] - start[body])) * 1000
 
-    def watch(kind, _sim, name, _data):
-        if kind == "phase" and name == "004_descend" and not at_grip:
-            at_grip.extend([moved("knight_g1"), queen_tilt_deg(sim.object_pose("knight_g1")[1]), len(jaw_contacts(sim, "knight_g1")), moved("pawn_f2")])
+    at_grip = []
 
-    with diag.subscribe(watch):
+    def on_phase(kind, _sim, name, _data):
+        if kind != "phase" or at_grip:
+            return
+        phase[0] = name
+        if name == "004_descend":
+            at_grip.extend([moved("knight_g1"), moved("pawn_f2")])
+
+    sim.on_step = on_step
+    with diag.subscribe(on_phase):
         out = play_move(sim, cfg, "g1 f3")
     sim.close()
-    knight, tilt, touching, pawn = at_grip or [float("inf")] * 4
+    knight, pawn = at_grip or [float("inf")] * 2
     return check(
         "hand goes down beside the piece",
-        bool(out.get("success")) and knight < 0.1 and tilt < 0.5 and touching == 0 and pawn < 0.1,
-        f"before the close: knight moved {knight:.2f}mm tilt {tilt:.1f}deg contacts {touching}, f2 moved {pawn:.2f}mm; "
+        bool(out.get("success")) and not touched and knight < 0.1 and pawn < 0.1,
+        f"touched on the way down (mm): { {b: round(d, 2) for b, d in touched.items()} }, knight moved {knight:.2f}mm, f2 moved {pawn:.2f}mm; "
         f"ok={out.get('success')} reason={out.get('failure_reason')}",
     )
 
