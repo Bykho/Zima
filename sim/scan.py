@@ -3,9 +3,10 @@
 Scan poses are chosen by where the camera looks, not where the gripper is:
 at the high "vertical" IK poses the D405 actually points 27-46 deg below
 horizontal. Candidates come from joint samples; each keeps every robot geom
-well above the tallest piece, and a greedy cover picks views until every
-square is seen steeply from two of them. A cover that still misses a square
-is not returned.
+well above the tallest piece and aims the optical axis at the board. A greedy
+cover picks views until every square is seen steeply from two of them, then
+drops a view that adds no remaining square. The tour prefers the next look
+that lands on a new place. A cover that still misses a square is not returned.
 """
 
 from __future__ import annotations
@@ -44,6 +45,8 @@ SCAN_SAMPLES = 30000
 SCAN_JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")
 TRANSIT_CHECKS = 12
 VIEW_MARGIN_PX = 8
+LOOK_BOARD_MARGIN_M = 0.02  # optical axis must hit the board, not the table beside it
+LOOK_STEP_M = 0.02  # consecutive scan looks closer than this are the same place
 
 
 class ScanCoverError(RuntimeError):
@@ -135,6 +138,32 @@ def _seen_mask(sim, pts: np.ndarray, fy: float, w: int, h: int, cos_tilt: float,
     )
 
 
+def _look_xy(sim, cfg: dict, camera: str = DEFAULT_CAMERA) -> np.ndarray | None:
+    """Board-plane hit of the wrist optical axis, or None if the axis misses the plane."""
+    cid = mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_CAMERA, camera)
+    cam = np.asarray(sim.data.cam_xpos[cid], dtype=float)
+    direction = -np.asarray(sim.data.cam_xmat[cid], dtype=float).reshape(3, 3)[:, 2]
+    surface = scene._board(cfg)[3]
+    if direction[2] >= -1e-6:
+        return None
+    t = (surface - cam[2]) / direction[2]
+    if t <= 0.0:
+        return None
+    return (cam + t * direction)[:2]
+
+
+def _looks_at_board(sim, cfg: dict, camera: str = DEFAULT_CAMERA) -> bool:
+    """True when the wrist camera is aimed at the board, not past its edge."""
+    hit = _look_xy(sim, cfg, camera)
+    if hit is None:
+        return False
+    origin = np.asarray(cfg.get("sim", {}).get("board", {}).get("origin", [0.16, -0.1165])[:2], dtype=float)
+    size = float(cfg.get("sim", {}).get("board", {}).get("square_size", 0.040375))
+    lo = origin - LOOK_BOARD_MARGIN_M
+    hi = origin + 8.0 * size + LOOK_BOARD_MARGIN_M
+    return bool(lo[0] <= hit[0] <= hi[0] and lo[1] <= hit[1] <= hi[1])
+
+
 def _square_view(sim, pt: np.ndarray, fy: float, w: int, h: int, camera: str) -> tuple[float, float, float, float]:
     R, t = _mujoco_cv_extrinsics(sim, camera)
     pc = (pt - t) @ R
@@ -166,6 +195,21 @@ def missing_squares(sim, cfg: dict, poses: list[dict[str, float]], camera: str =
     return [squares[i] for i in range(len(squares)) if int(count[i]) < COVER_TARGET]
 
 
+def _poses_usable(sim, cfg: dict, poses: list[dict[str, float]], camera: str = DEFAULT_CAMERA) -> bool:
+    """Cover is complete and every pose aims the wrist camera at the board."""
+    if missing_squares(sim, cfg, poses, camera):
+        return False
+    snap = sim.qpos()
+    try:
+        for q in poses:
+            sim.set_qpos({**snap, **q, "gripper": SCAN_GRIPPER}, hold=False)
+            if not _looks_at_board(sim, cfg, camera):
+                return False
+        return True
+    finally:
+        sim.set_qpos(snap, hold=True)
+
+
 def _joint_limits(sim) -> dict[str, np.ndarray]:
     return {j: np.array(sim.model.jnt_range[sim._joint[j]], dtype=float) for j in SCAN_JOINTS}
 
@@ -190,7 +234,7 @@ def _collect_candidates(sim, cfg: dict, camera: str, snap: dict, seed: int, n: i
         if not _clear(sim, geoms, lo, hi, surface):
             continue
         seen = _seen_mask(sim, pts, fy, w, h, cos_tilt, camera)
-        if seen.any():
+        if seen.any() and _looks_at_board(sim, cfg, camera):
             cands.append((q, seen))
     return cands
 
@@ -206,9 +250,20 @@ def _greedy_cover_from(
         if not need.any():
             break
         gains = [int((s & need).sum()) for _, s in left]
-        k = int(np.argmax(gains))
-        if gains[k] == 0:
+        best = max(gains) if gains else 0
+        if best == 0:
             break
+        # Same gain: keep the view whose joints sit farthest from poses already chosen,
+        # so the second look at a square is a new place, not a twitch beside the first.
+        prior = already + chosen
+        tied = [i for i, g in enumerate(gains) if g == best]
+        if prior:
+            def _sep(i: int) -> float:
+                q = left[i][0]
+                return min(sum((q[j] - p[j]) ** 2 for j in SCAN_JOINTS) for p in prior)
+            k = max(tied, key=_sep)
+        else:
+            k = tied[0]
         q, s = left.pop(k)
         chosen.append(q)
         count += s.astype(int)
@@ -237,6 +292,7 @@ def _refine_square(sim, cfg: dict, camera: str, snap: dict, square_i: int, seeds
             and VIEW_MARGIN_PX < u < w - VIEW_MARGIN_PX
             and VIEW_MARGIN_PX < v < h - VIEW_MARGIN_PX
             and tilt > cos_tilt
+            and _looks_at_board(sim, cfg, camera)
         )
         du = 0.0 if VIEW_MARGIN_PX < u < w - VIEW_MARGIN_PX else min(abs(u - VIEW_MARGIN_PX), abs(u - (w - VIEW_MARGIN_PX)))
         dv = 0.0 if VIEW_MARGIN_PX < v < h - VIEW_MARGIN_PX else min(abs(v - VIEW_MARGIN_PX), abs(v - (h - VIEW_MARGIN_PX)))
@@ -275,7 +331,7 @@ def _near_seeds(sim, cfg: dict, camera: str, snap: dict, square_i: int, seed: in
         if not _clear(sim, geoms, lo, hi, surface):
             continue
         z, u, v, tilt = _square_view(sim, pt, fy, w, h, camera)
-        if z > 0.09 and -50 <= u < w + 50 and -50 <= v < h + 50 and tilt > 0.3:
+        if z > 0.09 and -50 <= u < w + 50 and -50 <= v < h + 50 and tilt > 0.3 and _looks_at_board(sim, cfg, camera):
             found.append((z, q))
     found.sort(key=lambda row: row[0], reverse=True)
     return [q for _, q in found[:REFINE_SEEDS]]
@@ -309,7 +365,7 @@ def plan_scan_poses(sim, cfg: dict, camera: str = DEFAULT_CAMERA) -> list[dict[s
                     fy, w, h, cos_tilt = _view_params(sim, cfg, camera)
                     _, pts = _board_squares(cfg)
                     seen = _seen_mask(sim, pts, fy, w, h, cos_tilt, camera)
-                    if seen[i]:
+                    if seen[i] and _looks_at_board(sim, cfg, camera):
                         chosen.append(q)
                         count += seen.astype(int)
                         seeds = [s for s in seeds if any(abs(s[j] - q[j]) > 1e-6 for j in SCAN_JOINTS)]
@@ -321,11 +377,27 @@ def plan_scan_poses(sim, cfg: dict, camera: str = DEFAULT_CAMERA) -> list[dict[s
                 f"scan cover misses {missed} under the current wrist camera "
                 f"(need {COVER_TARGET} views each)"
             )
+        chosen = _prune_cover(sim, cfg, chosen, camera)
         if len(chosen) > MAX_VIEWS:
             raise ScanCoverError(f"scan cover needs {len(chosen)} views, cap is {MAX_VIEWS}")
     finally:
         sim.set_qpos(snap, hold=True)
-    return _tour(sim, cfg, snap, chosen)
+    return _tour(sim, cfg, snap, chosen, camera)
+
+
+def _prune_cover(sim, cfg: dict, poses: list[dict], camera: str) -> list[dict]:
+    """Drop a view that adds no square still short of COVER_TARGET."""
+    kept = list(poses)
+    changed = True
+    while changed and kept:
+        changed = False
+        for i in range(len(kept) - 1, -1, -1):
+            trial = kept[:i] + kept[i + 1 :]
+            if trial and not missing_squares(sim, cfg, trial, camera):
+                kept = trial
+                changed = True
+                break
+    return kept
 
 
 def _clear(sim, geoms, lo, hi, surface) -> bool:
@@ -352,16 +424,38 @@ def transit_clear(sim, cfg: dict, a: dict, b: dict) -> bool:
         sim.set_qpos(snap, hold=True)
 
 
-def _tour(sim, cfg: dict, start: dict, poses: list[dict]) -> list[dict]:
-    """Nearest-neighbor order from `start`, preferring joint moves that stay clear of the pieces."""
+def _pose_looks(sim, cfg: dict, poses: list[dict], camera: str) -> list[np.ndarray | None]:
+    snap = sim.qpos()
+    looks: list[np.ndarray | None] = []
+    try:
+        for q in poses:
+            sim.set_qpos({**snap, **q, "gripper": SCAN_GRIPPER}, hold=False)
+            looks.append(_look_xy(sim, cfg, camera))
+    finally:
+        sim.set_qpos(snap, hold=True)
+    return looks
+
+
+def _tour(sim, cfg: dict, start: dict, poses: list[dict], camera: str = DEFAULT_CAMERA) -> list[dict]:
+    """Visit looks that move across the board, preferring joint moves that stay clear of the pieces."""
     left = list(poses)
+    looks = _pose_looks(sim, cfg, left, camera)
     out: list[dict] = []
     cur = {j: float(start[j]) for j in SCAN_JOINTS}
+    cur_look = None
     while left:
         dist = [sum((p[j] - cur[j]) ** 2 for j in SCAN_JOINTS) for p in left]
-        order = np.argsort(dist)
+        order = list(np.argsort(dist))
+        if cur_look is not None:
+            stepped = [
+                int(k) for k in order
+                if looks[int(k)] is not None and float(np.linalg.norm(looks[int(k)] - cur_look)) >= LOOK_STEP_M
+            ]
+            if stepped:
+                order = stepped + [int(k) for k in order if int(k) not in stepped]
         pick = next((int(k) for k in order if transit_clear(sim, cfg, cur, left[int(k)])), int(order[0]))
         cur = left.pop(pick)
+        cur_look = looks.pop(pick)
         out.append(cur)
     return out
 
@@ -374,7 +468,7 @@ def _pose_key(sim, cfg: dict, camera: str = DEFAULT_CAMERA) -> str:
     b = cfg.get("sim", {}).get("board", {})
     parts = [b.get("origin", []), b.get("square_size"), b.get("yaw", 0.0), b.get("surface_z"),
              cfg.get("sim", {}).get("arm_base_position", []), SCAN_CLEAR_M, VIEW_MIN_M, VIEW_MAX_TILT_DEG, SCAN_SAMPLES,
-             SCAN_GRIPPER, COVER_TARGET, _camera_fingerprint(sim, cfg, camera)]
+             SCAN_GRIPPER, COVER_TARGET, LOOK_BOARD_MARGIN_M, LOOK_STEP_M, _camera_fingerprint(sim, cfg, camera)]
     return json.dumps(parts)
 
 
@@ -384,25 +478,22 @@ def scan_poses(sim, cfg: dict, camera: str = DEFAULT_CAMERA) -> list[dict[str, f
     key = _pose_key(sim, cfg, camera)
     if key in _POSE_CACHE:
         poses = _POSE_CACHE[key]
-        missed = missing_squares(sim, cfg, poses, camera)
-        if not missed:
+        if _poses_usable(sim, cfg, poses, camera):
             return poses
     disk = json.loads(POSE_FILE.read_text()) if POSE_FILE.exists() else {}
     poses = disk.get(key)
-    if poses is not None:
-        missed = missing_squares(sim, cfg, poses, camera)
-        if missed:
-            poses = None
+    if poses is not None and not _poses_usable(sim, cfg, poses, camera):
+        poses = None
     if poses is None:
         poses = plan_scan_poses(sim, cfg, camera)
-        missed = missing_squares(sim, cfg, poses, camera)
-        if missed:
+        if not _poses_usable(sim, cfg, poses, camera):
+            missed = missing_squares(sim, cfg, poses, camera)
             raise ScanCoverError(f"planned scan cover still misses {missed}")
         disk[key] = poses
         POSE_FILE.parent.mkdir(parents=True, exist_ok=True)
         POSE_FILE.write_text(json.dumps(disk, indent=1))
-    missed = missing_squares(sim, cfg, poses, camera)
-    if missed:
+    if not _poses_usable(sim, cfg, poses, camera):
+        missed = missing_squares(sim, cfg, poses, camera)
         raise ScanCoverError(f"cached scan poses miss {missed} under the current wrist camera")
     _POSE_CACHE[key] = poses
     return poses
@@ -489,12 +580,12 @@ def _poses_for_squares(sim, cfg: dict, squares: list[str]) -> list[dict[str, flo
     finally:
         sim.set_qpos(snap, hold=True)
     need = np.zeros(len(all_squares), dtype=int)
-    for i in want:
-        need[i] = 1
+    want_mask = np.zeros(len(all_squares), dtype=bool)
+    want_mask[want] = True
     chosen: list[dict[str, float]] = []
     left = list(range(len(poses)))
     while np.any(need[want] < 1) and left:
-        gains = [int((masks[k] & (need < 1)).sum()) for k in left]
+        gains = [int((masks[k] & want_mask & (need < 1)).sum()) for k in left]
         best = int(np.argmax(gains))
         if gains[best] == 0:
             break
