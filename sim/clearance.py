@@ -26,10 +26,6 @@ APPROACH_BODIES = ("gripper", "moving_jaw_so101_v1", "camera_mount", "wrist", "l
 PALM_BODIES = ("gripper", "camera_mount", "wrist")
 JAW_ONLY_BODIES = ("gripper", "moving_jaw_so101_v1")
 _ROLL_GRID_RAD = 0.35
-# Whole descend, grasp point included. The old (0.30, 0.55, 0.80) stopped
-# short of the grasp, so a moving jaw that ended 3 mm inside the neighbor
-# passed as "clear" and knocked it over on every 7th-rank pawn.
-_DESCEND_U = tuple(round(0.1 * i, 2) for i in range(1, 11))
 # Kinematic clearance the plan must keep to every bystander along the
 # approach. Covers ctrl tracking error (~1-2 mm) plus close-range perception
 # error (~1-3 mm). Overridable via sim.pickup.approach_margin_mm.
@@ -500,6 +496,36 @@ SELF_MARGIN = 0.002
 DRIVE_MARGIN = 0.004
 _TRANSIT_ABOVE_M = 0.04
 _DRIVE_STEP_RAD = 0.04
+
+
+class ArmBlockedError(RuntimeError):
+    """The arm cannot move without touching itself, the board or a piece. The message names both parts."""
+
+
+_PAN_STEP_RAD = 0.02
+
+
+@probing
+def check_base_clear(sim) -> None:
+    """Raise ArmBlockedError if the shoulder overlaps the board at any pan angle.
+
+    The shoulder only turns with the pan, so this covers every pose. Without it
+    the arm jams on the board edge and the scan reports unseen squares.
+    """
+    start = sim.qpos()
+    lo, hi = sim.joint_limits()["shoulder_pan"]
+    worst = None
+    for pan in np.arange(float(lo), float(hi), _PAN_STEP_RAD):
+        sim.set_qpos({"shoulder_pan": float(pan)}, hold=False)
+        hit = closest_pair(sim, ("shoulder",), ["board"])
+        if hit is not None and (worst is None or hit["clearance_mm"] < worst[0]["clearance_mm"]):
+            worst = (hit, float(pan))
+    sim.set_qpos(start, hold=False)
+    if worst is not None and worst[0]["clearance_mm"] < 0.0:
+        raise ArmBlockedError(
+            f"the shoulder bracket overlaps the board by {-worst[0]['clearance_mm']:.2f} mm at pan {np.degrees(worst[1]):.0f} deg: "
+            "the arm base is too close to the board"
+        )
 
 
 def self_gap(sim) -> float:

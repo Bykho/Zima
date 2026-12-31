@@ -6,7 +6,7 @@ import numpy as np
 
 from clearance import JAW_BODIES, obstacle_bodies, plan_approach
 from ik import EE_SITE, gripper_tilt_deg, joint_limit_margin
-from mj import ARM_JOINTS, JOINT_NAMES, Sim
+from mj import ARM_JOINTS, Sim
 import pickup
 from pickup import (
     _drive_arm,
@@ -100,11 +100,7 @@ def physical_descend(sim: Sim, target, path_q: list[dict], duration: float = 1.2
         "ok": err_mm < 20.0 and not aborted,
         "aborted": aborted,
         "tilt_deg": gripper_tilt_deg(sim),
-        "ik_solved": True,
-        "first_contact_step": None,
         "first_contact_jaw": _contact_jaws(hits) if hits else None,
-        "peak_force": {n: 0.0 for n in JOINT_NAMES},
-        "samples": [],
         "ee_requested": _xyz(target_ee),
         "ee_actual": _xyz(pos),
         "ee_err_mm": err_mm,
@@ -117,8 +113,6 @@ def physical_descend(sim: Sim, target, path_q: list[dict], duration: float = 1.2
         "pre_close_contacts": len(hits),
         "pre_close_gap_mm": min_jaw_gap(sim, tid) * 1000,
         "jaw_before_close": jaw_snapshot(sim, tid),
-        "saturated": [],
-        "path_replay": True,
     }
 
 
@@ -275,8 +269,8 @@ def run(m: Move, planner=plan_approach):
         result["failure_target"] = _xyz(grasp)
         log_state(sim, "fail_descend", extra={"target": _xyz(grasp), "aborted": desc["aborted"]})
         return Fail("approach", result["failure_reason"])
-    result["descend"] = {k: v for k, v in desc.items() if k not in ("samples", "ik_jaw", "jaw_before_close")}
-    result["ik_solved"] = bool(desc.get("ik_solved"))
+    result["descend"] = {k: v for k, v in desc.items() if k not in ("ik_jaw", "jaw_before_close")}
+    result["ik_solved"] = True
     result["ik_residual_mm"] = desc.get("ik_residual_mm")
     result["ee_actual"] = desc.get("ee_actual")
     result["ee_err_mm"] = desc.get("ee_err_mm")
@@ -287,7 +281,7 @@ def run(m: Move, planner=plan_approach):
     result["first_contact_jaw"] = desc.get("first_contact_jaw")
     result["ik_jaw"] = desc.get("ik_jaw")
     result["jaw_before_close"] = desc.get("jaw_before_close")
-    if not desc.get("ik_solved") or not desc["ok"]:
+    if not desc["ok"]:
         result["failure_reason"] = _descend_fail_reason(desc)
         result["failure_check"] = "physical_descend"
         result["failure_target"] = _xyz(grasp)
@@ -302,7 +296,6 @@ def run(m: Move, planner=plan_approach):
             "pre_close_contacts": desc["pre_close_contacts"],
             "pre_close_gap_mm": round(desc["pre_close_gap_mm"], 2),
             "queen_xy_mm": round(desc["queen_xy_mm"], 2),
-            "saturated": desc["saturated"],
         },
     )
 

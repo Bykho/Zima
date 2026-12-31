@@ -41,11 +41,13 @@ from ik import (
 from mj import ARM_JOINTS, DEBUG_DIR, Sim, load_config, probing
 from clearance import (
     APPROACH_BODIES,
+    ArmBlockedError,
     CAMERA_BODIES,
     SELF_MARGIN,
     _WORKSPACE_R_M,
     _arm_base_xy,
     board_top_z,
+    check_base_clear,
     closest_pair,
     drive_hit,
     neighbor_approach_gap,
@@ -212,7 +214,11 @@ _CLEAR_GAP = 0.004
 
 
 def seed_vertical(sim: Sim, cfg: dict):
-    """Return to the vertical seed under physics: rise over the pieces, transit, fold at the seed."""
+    """Return to the vertical seed under physics: rise over the pieces, transit, fold at the seed.
+
+    Raises ArmBlockedError, with the arm stopped, if something is in the way.
+    """
+    check_base_clear(sim)
     seed = _vertical_seed(cfg)
     cur = sim.qpos()
     err = max(abs(cur.get(k, 0.0) - float(seed.get(k, 0.0))) for k in seed)
@@ -406,8 +412,18 @@ def _clear_to_seed(sim: Sim, cfg: dict, seed: dict):
     _safe_lin(sim, park, cfg, lock, obstacles=obstacles, duration=0.55)
     # High transit is over the pieces; the last fold is local at the seed XY
     # so the gripper points down again without sweeping rank 1.
-    for q in plan_drive(sim, seed, [], z_safe) or []:
-        move_qpos(sim, q, duration=0.4, physics=True)
+    path = plan_drive(sim, seed, [*obstacles, "board"], z_safe)
+    hit = sim._drive_hit if path is None else None
+    for q in path or []:
+        if not move_qpos(sim, q, duration=0.4, physics=True):
+            hit = drive_hit(sim, [q]) or {}
+            break
+    if hit is not None:
+        why = "no way home: the arm would touch itself"
+        if hit:
+            why = f"no way home: {hit['robot']} would come within {hit['clearance_mm']} mm of {hit['body']}"
+        log_state(sim, "fail_home", extra={"check": why})
+        raise ArmBlockedError(why)
 
 
 def _reset_ik_seed(sim: Sim, cfg: dict, keep: dict | None = None):
@@ -1308,7 +1324,11 @@ def _reach_observe(sim: Sim, cfg: dict, target_xyz, tid: str) -> list[float] | N
     hit = _attempt(0.8)
     if hit is not None:
         return hit
-    seed_vertical(sim, cfg)
+    try:
+        seed_vertical(sim, cfg)
+    except ArmBlockedError as exc:
+        sim._last_look_fail = {"check": str(exc), "target": list(target_xyz)}
+        return None
     report = {}
     looks = find_observe_poses(sim, cfg, target_xyz, report=report)
     hit = _try(looks, 0.9)
@@ -1789,8 +1809,6 @@ def execute_move(sim: Sim, cfg: dict, spawn_xy=None, scenario: dict | None = Non
         base = square_to_world(source, cfg, z=surface)
         spawn = [base[0] + offset_xy[0], base[1] + offset_xy[1], base[2]]
     result["spawn_xyz"] = _xyz(spawn)
-    if sc.get("seed_home", sc.get("reset_board", True)):
-        seed_vertical(sim, cfg)
     m = Move(sim, cfg, sc, result)
     for k, v in dict(p=p, tid=tid, source=source, dest=dest, use_vision=use_vision, geom=geom, surface=surface,
                      open_g=open_g, release_open=release_open, closed_g=closed_g, pre_z=pre_z, grasp_z=grasp_z,
@@ -1814,6 +1832,13 @@ def execute_move(sim: Sim, cfg: dict, spawn_xy=None, scenario: dict | None = Non
             again["grasp_retry_log"] = nxt.retry_log + list(again.get("grasp_retry_log") or [])
         return again
 
+    if sc.get("seed_home", sc.get("reset_board", True)):
+        try:
+            seed_vertical(sim, cfg)
+        except ArmBlockedError as exc:
+            result["failure_reason"] = "ARM_BLOCKED"
+            result["failure_check"] = str(exc)
+            return _end(Fail("home", result["failure_reason"]))
     P["retreat"].unhook(m)
     _collateral_snapshot()
 
