@@ -1,8 +1,8 @@
 """Board scan: wrist-camera sweep → heightmap + brightness → detected pieces.
 
 Scan poses are chosen by where the camera looks, not where the gripper is:
-at the high "vertical" IK poses the D405 actually points 27-46 deg below
-horizontal. Candidates come from joint samples; each keeps every robot geom
+with the hand as vertical as IK gets it at EE z = 0.20 m, the D405 points only
+13-46 deg below horizontal. Candidates come from joint samples; each keeps every robot geom
 well above the tallest piece and aims the optical axis at the board. A greedy
 cover picks views until every square is seen steeply from two of them, then
 drops a view that adds no remaining square. The tour prefers the next look
@@ -27,10 +27,10 @@ from squares import FILES, square_to_world
 
 ROBOT_BODIES = ("upper_arm", "lower_arm", "wrist", "gripper", "moving_jaw_so101_v1", "camera_mount")
 SCAN_CLEAR_M = 0.07  # robot geoms over the board stay above this (tallest man 55 mm)
-VIEW_MIN_M = 0.12  # square center at least this far from the lens (55 mm tops stay past the 70 mm near clip)
+VIEW_MIN_M = 0.115  # lens to the square's aim point, 10 mm up: a 55 mm top is at most 45 mm nearer, so it stays past the 70 mm near clip
 VIEW_MAX_M = 0.42
 VIEW_MAX_TILT_DEG = 60.0
-SCAN_GRIPPER = 0.0  # jaws shut: smallest silhouette in the wrist view
+SCAN_GRIPPER = 0.0  # jaws shut: smallest hand to keep clear. The camera is on the fixed jaw; its view does not depend on this
 COVER_TARGET = 2
 MAX_VIEWS = 24  # safety cap only; a short cover is an error, not a partial return
 PIECE_MIN_CELLS = 12

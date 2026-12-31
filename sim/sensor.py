@@ -54,7 +54,7 @@ def wrist_sees_point(sim, xyz, camera: str = DEFAULT_CAMERA) -> bool:
 
 def robot_blocks_view(sim, xyz, robot_bodies, camera: str = DEFAULT_CAMERA) -> bool:
     """True if one of the robot's own links is on the line of sight from the
-    wrist camera to world XYZ (the jaws hang in its view)."""
+    wrist camera to world XYZ."""
     import mujoco
 
     cid = mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_CAMERA, camera)

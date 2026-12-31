@@ -56,7 +56,7 @@ sim:
     reorient_nest: [0.22, -0.26, 0.024]
     yaw: 0.0
   camera:
-    # Wrist RGB-D capture size. Pose and fovy come from so101.xml (jaw wedge).
+    # Wrist RGB-D capture size. Pose and fovy come from so101.xml (wedge on the fixed jaw).
     width: 320
     height: 240
 
