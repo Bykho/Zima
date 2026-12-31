@@ -7,7 +7,9 @@ sim:
   # Board is 85% of the 47.5 mm layout (40.375 mm squares). Piece meshes
   # stay the same size — only square centers move. origin_x = arm_x + 0.08;
   # origin_y = arm_y - 4 * square.
-  arm_base_position: [0.08, 0.045, 0.0]
+  # z: the base mesh's flat bottom is 2.4 mm below its origin, so 0.0024 rests
+  # it on the table (z = 0).
+  arm_base_position: [0.08, 0.045, 0.0024]
   motor_force: 200.0
   pickup:
     source: d1

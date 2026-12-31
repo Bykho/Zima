@@ -30,7 +30,7 @@ def layout_cases() -> list[dict]:
 
 
 def reach_cases() -> list[dict]:
-    return [{"id": f"base_{dx:.2f}_{dy:.2f}", "pos": [dx, dy, 0.0]} for dx in BASE_DX for dy in BASE_DY]
+    return [{"id": f"base_{dx:.2f}_{dy:.2f}", "pos": [dx, dy]} for dx in BASE_DX for dy in BASE_DY]
 
 
 def layout_cfg(cfg: dict, size: float, gap: float) -> dict:
@@ -141,7 +141,7 @@ def run_reach(case: dict, wall: str, timeout: float) -> dict:
         cfg = load_config()
         sim = Sim(cfg=cfg)
         sim.quiet = True
-        sim.apply_arm_base(case["pos"])
+        sim.apply_arm_base([*case["pos"], cfg["sim"]["arm_base_position"][2]])
         squares = [sq for _, sq in STARTING_POSITION]
         z = float(cfg["sim"]["pickup"]["observe_z"])
         hits = [sq for sq in squares if _observe_ok(sim, cfg, sq, z)]
