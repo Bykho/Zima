@@ -662,6 +662,31 @@ def test_hand_goes_down_beside_piece():
     )
 
 
+def test_shifting_piece_is_not_a_drop():
+    """c6 d4 with the knight seen 1 mm off in x and y: it shifts in the pads on the way, which is not a drop."""
+    import numpy as np
+    import pickup
+    from episode import play_move
+
+    cfg = load_config()
+    surface = float(cfg["sim"]["board"]["surface_z"])
+    sim = Sim(xml_path=pickup.FULL_BOARD_XML, cfg=cfg)
+    sim.quiet = True
+    pickup.seed_vertical(sim, cfg)
+    for body, sq in (("knight_g1", "e5"), ("knight_b8", "c6")):
+        sim.place_object(body, square_to_world(sq, cfg, z=surface))
+    sim.step(40)
+    seen = pickup.perceived_xy
+    pickup.perceived_xy = lambda *a, **k: [v + 0.001 for v in seen(*a, **k)[:2]]
+    try:
+        out = play_move(sim, cfg, "c6 d4")
+    finally:
+        pickup.perceived_xy = seen
+    off = float(np.hypot(*(sim.object_pose("knight_b8")[0][:2] - np.asarray(square_to_world("d4", cfg)[:2])))) * 1000
+    sim.close()
+    return check("a piece shifting in the jaws is not a drop", bool(out.get("success")), f"ok={out.get('success')} reason={out.get('failure_reason')} off={off:.1f}mm")
+
+
 def test_nxb5_capture():
     """Opera Nxb5 as one capture: dump b5, land the knight, leave c6/c4/b3."""
     import numpy as np
@@ -879,6 +904,7 @@ def main():
         results.append(test_nest_stands_fallen())
         results.append(test_place_b5_no_collateral())
         results.append(test_hand_goes_down_beside_piece())
+        results.append(test_shifting_piece_is_not_a_drop())
         results.append(test_nxb5_capture())
         results.append(test_bxb5_capture())
         results.append(test_cxb5_capture())

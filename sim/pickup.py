@@ -685,10 +685,16 @@ def close_gripper(sim: Sim, closed: float, steps: int = 200):
         sim.step()
     sim.hold({**sim.qpos(), "gripper": closed})
     sim.step(30)
-    if closed >= start:
-        return
-    # A jaw closing on a piece creeps for a while before it stalls; reading
-    # the grasp before then is a coin flip on the speed threshold.
+    if closed < start:
+        settle_grip(sim)
+
+
+def settle_grip(sim: Sim):
+    """Wait for the jaws to stop.
+
+    They creep for a while after closing on a piece, and again when it shifts
+    in the pads. Reading the grasp before then is a coin flip on the speed threshold.
+    """
     still = 0
     for _ in range(GRIP_SETTLE_STEPS):
         still = still + 1 if abs(float(sim.qvel()["gripper"])) < GRIP_STILL_RADS else 0
@@ -1033,6 +1039,12 @@ def _retry_policy(sim: Sim, cfg: dict, sc: dict, failed: dict, tid: str, surface
 def grasp_acquired(sim: Sim, object_id: str | None = None) -> bool:
     """Jaws are squeezing something: gripper servo load and speed, the only grasp sensors on the arm."""
     return jaw_squeezing(sim)
+
+
+def still_held(sim: Sim, object_id: str | None = None) -> bool:
+    """The jaws still hold the piece after a move, once they have settled."""
+    settle_grip(sim)
+    return grasp_acquired(sim, object_id)
 
 
 def object_on_board(sim: Sim, surface: float, z_tol: float = 0.012, object_id: str | None = None) -> bool:

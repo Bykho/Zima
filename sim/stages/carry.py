@@ -41,6 +41,7 @@ from pickup import (
     log_state,
     queen_upright,
     robot_part,
+    still_held,
 )
 from scenario import STARTING_AT
 from occupancy import square_of_body
@@ -418,7 +419,7 @@ def _plumb_transport(
     result["transit_z"] = z_t
     log_state(sim, "006_lift")
     plumb.follow(sim, over, plumb.PLUMB_SPEED_MPS)
-    held = grasp_acquired(sim, tid)
+    held = still_held(sim, tid)
     result["lift_success"] = held
     result["transport_success"] = held
     log_state(sim, "007_transport", extra={"target": _xyz(hover), "path": "plumb"})
@@ -799,7 +800,7 @@ def carry(m: Move, use_plumb: bool = True, legacy_fallback: bool = True):
         result["place_diag"]["held_xy_after_lift_mm"] = [round(float(qpos[0]) * 1000, 1), round(float(qpos[1]) * 1000, 1)]
         result["place_diag"]["T_ee_after_lift_mm"] = [round(v, 1) for v in result["T_gripper_queen_lift"]["p_ee_mm"]]
         clearance = float(p.get("lift_clearance", 0.04))
-        held = grasp_acquired(sim, tid)
+        held = still_held(sim, tid)
         lifted = qpos[2] > surface + clearance
         result["max_queen_height_mm"] = float(qpos[2] * 1000)
         result["lift_success"] = bool(lifted and held and queen_upright(qquat, tilt_max=0.7))
@@ -823,7 +824,7 @@ def carry(m: Move, use_plumb: bool = True, legacy_fallback: bool = True):
             result["carry_level_roll_deg"] = round(_level_pinch_axis(sim), 2)
         else:
             result["carry_level_roll_deg"] = 0.0
-        if not grasp_acquired(sim, tid):
+        if not still_held(sim, tid):
             result["failure_reason"] = "LIFT_DROP"
             result["lift_success"] = False
             return Fail("carry", result["failure_reason"], "pick")
@@ -889,7 +890,7 @@ def carry(m: Move, use_plumb: bool = True, legacy_fallback: bool = True):
         # Near-base dests carry low (the 10 cm hover is dead). 40 mm clearance
         # then called a held piece on dest a drop and scooped it into the cup.
         held_over = bool(
-            grasp_acquired(sim, tid)
+            still_held(sim, tid)
             and (float(qpos[2]) > surface + 0.012 or over_dest)
         )
         result["transport_success"] = bool(held_over and over_dest and not result["transport_contact_transit"])
