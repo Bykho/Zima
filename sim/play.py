@@ -203,6 +203,7 @@ def _run_move(sim, cfg, text: str, viewer) -> dict:
     detail = _fail_detail(result)
     if detail:
         print(detail)
+    print(f"world  {score}")
     if score and result.get("success") and not score["ok"]:
         what = f"disturbed {[d['body'] for d in score['disturbed']]}" if score["disturbed"] else "mover not on its square"
         print(f"FAIL  world: {what}")
