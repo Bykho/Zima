@@ -1,4 +1,4 @@
-"""Approach stage: plan a collision-free vertical approach, reach pregrasp, look at the piece top, descend to the grasp."""
+"""Approach stage: plan a collision-free vertical approach, look again if the first look gave no shape fit, reach pregrasp, descend to the grasp."""
 
 from __future__ import annotations
 
@@ -325,7 +325,7 @@ def physical_descend(sim: Sim, target, duration: float = 1.2, lock_joints=(), pa
 
 
 def run(m: Move, planner=plan_approach):
-    """Plan the approach, reach pregrasp, re-look and re-verify, descend to the grasp."""
+    """Plan the approach, re-look and re-verify if the piece has no shape fit yet, reach pregrasp, descend to the grasp."""
     sim, cfg, sc, result, tid, surface, source, use_vision, queen_xyz, grasp_z, geom, open_g, plan_xy, grasp_xy, pre, actual = m.sim, m.cfg, m.sc, m.result, m.tid, m.surface, m.source, m.use_vision, m.queen_xyz, m.grasp_z, m.geom, m.open_g, m.plan_xy, m.grasp_xy, m.pre, m.actual
     clutter = [n for n in obstacle_bodies(sim, skip={tid}) if n != "board"]
     result["occupied_neighbors"] = sorted(clutter)
@@ -413,7 +413,12 @@ def run(m: Move, planner=plan_approach):
             return move_lin(sim, plan["pre"], duration=1.0, physics=True, n_wp=6, lock_joints=grasp_lock, down=True)
         return move_ik(sim, plan["pre"], duration=1.0, physics=True, lock_joints=grasp_lock, down=True)
 
-    if use_vision and not sc.get("_from_nest"):
+    # A shape fit in `locate` places the piece to a fraction of a millimetre and
+    # nothing touches it in between, so only an estimate without one is looked
+    # at again.
+    close_range = use_vision and not sc.get("_from_nest")
+    look_again = close_range and not result.get("shape_fitted")
+    if look_again:
         # Close look and grasp are different poses. See the piece top first,
         # then move to the grasp.
         top = piece_top_xyz(cfg, tid, source, xy=queen_xyz)
@@ -439,39 +444,41 @@ def run(m: Move, planner=plan_approach):
         # Looked up on the module: the perception_error suite wraps it to inject error.
         plan_xy = pickup.perceived_xy(sim, queen_xyz)
         grasp_xy = _grasp_xy_for_roll(sim, plan_xy, surface + grasp_z, geom, approach.get("roll"))
-        # The plan was verified against the long-range estimate. Re-check
-        # the chosen approach on the refined grasp; if the jaws would now
-        # clip a bystander, re-plan from here before going down.
-        if clutter:
-            status = verify_approach(
-                sim, pre, [grasp_xy[0], grasp_xy[1], surface + grasp_z], clutter,
-                float(approach["gripper"]), approach.get("roll"), lock, cfg=cfg, target=tid,
-                margin=HARD_MARGIN if approach.get("degraded") else None,
-            )
-            result["approach_reverify"] = status
-            if status == "ok":
-                descend_path = getattr(sim, "_cand_path", None) or descend_path
-            if status != "ok":
-                again = _plan(pre, [grasp_xy[0], grasp_xy[1], surface + grasp_z])
-                result["approach_replan"] = {k: again.get(k) for k in _plan_keys}
-                if not again["ok"]:
-                    result["failure_reason"] = (
-                        "NO_COLLISION_FREE_APPROACH" if again.get("reachable") else "IK_NO_SOLUTION"
-                    )
-                    result["failure_check"] = again.get("reason") or "plan_approach"
-                    result["failure_target"] = _xyz(pre)
-                    result["ee_requested"] = result["failure_target"]
-                    log_state(sim, "fail_pregrasp", extra={"target": _xyz(pre), "approach": result["approach_replan"], "check": result["failure_check"]})
-                    return Fail("approach", result["failure_reason"])
-                approach = again
-                lock = tuple(approach["lock_joints"])
-                hold = tuple(j for j in dict.fromkeys((*lock, "wrist_roll")) if j != "wrist_flex")
-                grasp_lock = tuple(j for j in lock if j != "wrist_flex")
-                pre = list(approach["pre"])
-                grasp_xy = list(approach["grasp"][:2])
-                descend_path = approach.get("path_q")
-                pickup_clear = bool(clutter) or approach["n_wp"] > 1
-                result["approach_plan"] = {k: approach.get(k) for k in _plan_keys}
+    # Re-check the chosen approach on the grasp as it stands now; if the jaws
+    # would clip a bystander, re-plan from here before going down. The descent
+    # replays the path found here, which holds the wrist at one pitch, not the
+    # planner's, which swings it on the way down.
+    if close_range and clutter:
+        status = verify_approach(
+            sim, pre, [grasp_xy[0], grasp_xy[1], surface + grasp_z], clutter,
+            float(approach["gripper"]), approach.get("roll"), lock, cfg=cfg, target=tid,
+            margin=HARD_MARGIN if approach.get("degraded") else None,
+        )
+        result["approach_reverify"] = status
+        if status == "ok":
+            descend_path = getattr(sim, "_cand_path", None) or descend_path
+        if status != "ok":
+            again = _plan(pre, [grasp_xy[0], grasp_xy[1], surface + grasp_z])
+            result["approach_replan"] = {k: again.get(k) for k in _plan_keys}
+            if not again["ok"]:
+                result["failure_reason"] = (
+                    "NO_COLLISION_FREE_APPROACH" if again.get("reachable") else "IK_NO_SOLUTION"
+                )
+                result["failure_check"] = again.get("reason") or "plan_approach"
+                result["failure_target"] = _xyz(pre)
+                result["ee_requested"] = result["failure_target"]
+                log_state(sim, "fail_pregrasp", extra={"target": _xyz(pre), "approach": result["approach_replan"], "check": result["failure_check"]})
+                return Fail("approach", result["failure_reason"])
+            approach = again
+            lock = tuple(approach["lock_joints"])
+            hold = tuple(j for j in dict.fromkeys((*lock, "wrist_roll")) if j != "wrist_flex")
+            grasp_lock = tuple(j for j in lock if j != "wrist_flex")
+            pre = list(approach["pre"])
+            grasp_xy = list(approach["grasp"][:2])
+            descend_path = approach.get("path_q")
+            pickup_clear = bool(clutter) or approach["n_wp"] > 1
+            result["approach_plan"] = {k: approach.get(k) for k in _plan_keys}
+    if look_again:
         # The look can leave the wrist pitched. Restore the vertical pinch
         # before moving to the grasp.
         vert = _vertical_wrist(sim, [plan_xy[0], plan_xy[1], surface + grasp_z])
@@ -563,7 +570,7 @@ def run(m: Move, planner=plan_approach):
 
 @register("approach", "vertical_column")
 class VerticalColumn:
-    """Collision-free vertical approach, pregrasp, re-look and re-verify, descend to the grasp."""
+    """Collision-free vertical approach, re-look if the piece has no shape fit, pregrasp, descend to the grasp."""
 
     def plan(self, sim, pre, grasp, open_g, clutter, **kw) -> dict:
         """Collision-free pregrasp/roll/aperture for a grasp; also how unstack judges blockers."""
