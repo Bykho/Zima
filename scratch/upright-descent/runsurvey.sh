@@ -1,0 +1,2 @@
+tag=$1; variant=$2; cd /tmp/col
+for i in 0 1; do for k in 1 4; do n=sm-$k-$i; (echo "from scenario import body_kind"; echo "import importlib, clearance; importlib.reload; import clearance as C"; cat survey_head.py; [ -n "$variant" ] && cat $variant; echo "SHARD=($i,2); OUT='/tmp/col/$tag-$k-$i.json'"; sed "s/^from stages import grasp_plan as GP/from stages import grasp_plan as GP/" survey.py) > $n.py; bash q.sh $n $n.py & done; done; wait
