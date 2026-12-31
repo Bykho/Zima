@@ -413,9 +413,9 @@ def run(m: Move, planner=plan_approach):
             return move_lin(sim, plan["pre"], duration=1.0, physics=True, n_wp=6, lock_joints=grasp_lock, down=True)
         return move_ik(sim, plan["pre"], duration=1.0, physics=True, lock_joints=grasp_lock, down=True)
 
-    # A shape fit in `locate` places the piece to a fraction of a millimetre and
-    # nothing touches it in between, so only an estimate without one is looked
-    # at again.
+    # Nothing touches the piece after `locate`, and a second look repeats the
+    # first shape fit, including its errors, so it adds nothing. Only an
+    # estimate without a fit is looked at again.
     close_range = use_vision and not sc.get("_from_nest")
     look_again = close_range and not result.get("shape_fitted")
     if look_again:
