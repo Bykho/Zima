@@ -5,7 +5,7 @@ from __future__ import annotations
 import mujoco
 import numpy as np
 
-from clearance import _WORKSPACE_R_M, _arm_base_xy
+from clearance import ArmOffPathError, _WORKSPACE_R_M, _arm_base_xy
 from ik import EE_SITE, move_lin, move_qpos, pose_reaches, reachable_approaches, solve_ik
 from mj import ARM_JOINTS, Sim, probing
 from pickup import (
@@ -579,11 +579,14 @@ def recover_to_nest(sim: Sim, cfg: dict, tid: str) -> dict:
         if float(qpos[2]) <= lip_z + 0.006 or float(ee[2]) <= lip_z + 0.004:
             break
         down = [float(ee[0]), float(ee[1]), max(lip_z, float(ee[2]) - 0.008)]
-        if not _move_hold(sim, down, closed_g, duration=0.35, n_wp=3, lock=_WRIST_HOLD, tid=tid, require_grasp=False):
-            if not _move_hold(
-                sim, down, closed_g, duration=0.35, n_wp=3, lock=("wrist_roll",), tid=tid, require_grasp=False
-            ):
-                break
+        try:
+            if not _move_hold(sim, down, closed_g, duration=0.35, n_wp=3, lock=_WRIST_HOLD, tid=tid, require_grasp=False):
+                if not _move_hold(
+                    sim, down, closed_g, duration=0.35, n_wp=3, lock=("wrist_roll",), tid=tid, require_grasp=False
+                ):
+                    break
+        except ArmOffPathError:
+            break  # the hand rests on the cup
     log_state(sim, "recover_insert", extra={"target": _xyz(nest), "piece_xy_mm": round(_piece_nest_dist(sim, tid, nest) * 1000.0, 1)})
     arm = {n: sim.qpos()[n] for n in ARM_JOINTS}
     g0 = float(sim.qpos()["gripper"])
