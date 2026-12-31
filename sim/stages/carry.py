@@ -345,6 +345,80 @@ def _release_beside(sim: Sim, avoid: list[str], grip: float, widest: float) -> f
     return float(least)
 
 
+_LOWER_STEP_M = 0.01
+
+
+def _upright_carry(sim: Sim, tid: str, dest_xy, piece_place_z: float, obstacles: list[str], release_open: float):
+    """plan(roll, low=False) for carrying the piece upright from the grip the arm is at.
+
+    It gives (release, lean_deg, place, hover, over, down) for one wrist roll at
+    the destination, or a dict that says why there is none. The hand crosses
+    above every piece, or with `low` at the highest height below that where the
+    arm reaches and the held piece clears the others: close to its base the arm
+    cannot hold a piece upright that high.
+    """
+    v_local, p_local = plumb.hand_frame(sim, tid)
+    avoid = [n for n in obstacles if n not in (tid, "board")]
+    gpos, _ = sim.site_pose(EE_SITE)
+    z_t, _ = safe_transit_ee_z(sim, float(gpos[2]), tid, obstacles)
+    z_t = max(z_t, float(gpos[2]) + plumb.PLUMB_END_M)
+    end = plumb.PLUMB_END_M
+    loose = plumb.AIRBORNE_TILT_DEG
+    snap, grip = {j: sim.qpos()[j] for j in ARM_JOINTS}, float(sim.qpos()["gripper"])
+
+    @probing
+    def _plan(sim, roll: float, low: bool = False):
+        try:
+            sim.set_qpos({**snap, "gripper": grip, "wrist_roll": roll}, hold=True)
+            place = plumb.ee_for_piece(sim, [dest_xy[0], dest_xy[1], piece_place_z], v_local, p_local)
+            if place is None:
+                return {"no_pose": sim.plumb_fail}
+            why = None
+            for z in np.arange(z_t - _LOWER_STEP_M, max(gpos[2], place[2]) + _LOWER_STEP_M, -_LOWER_STEP_M) if low else [z_t]:
+                got = _at(sim, roll, place, float(z), low)
+                if not isinstance(got, dict):
+                    return got
+                why = why or got
+            return why or {"no_carry": {"why": "no height"}}
+        finally:
+            sim.set_qpos({**snap, "gripper": grip}, hold=False)
+
+    def _at(sim, roll: float, place, z: float, low: bool):
+        first = [gpos[0], gpos[1], min(gpos[2] + end, z)]
+        above = [place[0], place[1], min(place[2] + end, z)]
+        hover = [place[0], place[1], z]
+        sim.set_qpos(snap, hold=True)
+        over = plumb.plan(sim, [(first, plumb.LIFT_TILT_DEG), ([gpos[0], gpos[1], z], loose), (hover, loose)], v_local, avoid, roll=roll)
+        if over is None:
+            return {"no_carry": sim.plumb_fail}
+        sim.set_qpos(over[-1], hold=True)
+        down = plumb.plan(sim, [(above, loose), (place, plumb.PLACE_TILT_DEG)], v_local, avoid, gap=plumb.PLUMB_LOWER_GAP_M)
+        if down is None:
+            return {"no_lower": sim.plumb_fail}
+        if low:
+            sim.set_qpos(snap, hold=True)
+            hit = plumb.held_hit(sim, tid, over, avoid)
+            if hit is not None:
+                return {"no_carry": hit}
+        sim.set_qpos(down[-1], hold=False)
+        return _release_beside(sim, avoid, grip, release_open), plumb.max_lean_deg(sim, over + down, v_local), place, hover, over, down
+
+    return lambda roll, low=False: _plan(sim, roll, low)
+
+
+@probing
+def can_carry_upright(sim: Sim, m: Move, q_grasp: dict, low: bool) -> bool:
+    """Whether the piece could go upright from the grip at `q_grasp` to its destination (_upright_carry). Leaves the arm at the grip."""
+    sim.set_qpos({**q_grasp, "gripper": m.closed_g}, hold=True)
+    plan = _upright_carry(sim, m.tid, m.dest_xy, m.surface + m.place_hover, obstacle_bodies(sim, skip={m.tid}), m.release_open)
+    return any(not isinstance(plan(r, low), dict) for r in _carry_rolls(sim))
+
+
+def carries_upright(m: Move) -> bool:
+    """Bowl dumps, nest re-picks and lift-only moves are not carried upright."""
+    return not m.off_board and not m.sc.get("_from_nest") and m.sc.get("stop_after") != "lift"
+
+
 def _plumb_transport(
     sim: Sim, tid: str, result: dict, dest_xy, piece_place_z: float, lift_z: float, obstacles: list[str], release_open: float
 ) -> dict | None:
@@ -358,42 +432,11 @@ def _plumb_transport(
     None: no plumb path exists, nothing moved. Otherwise {"place": ee, "release":
     opening} or {"failure_reason": ...} after the arm has moved.
     """
-    v_local, p_local = plumb.hand_frame(sim, tid)
+    plan = _upright_carry(sim, tid, dest_xy, piece_place_z, obstacles, release_open)
+    turn_from = float(sim.qpos()["wrist_roll"])
     avoid = [n for n in obstacles if n not in (tid, "board")]
-    gpos, _ = sim.site_pose(EE_SITE)
-    z_t, _ = safe_transit_ee_z(sim, float(gpos[2]), tid, obstacles)
-    z_t = max(z_t, float(gpos[2]) + plumb.PLUMB_END_M)
-    end = plumb.PLUMB_END_M
-    low = [float(gpos[0]), float(gpos[1]), float(gpos[2]) + end]
-    up = [float(gpos[0]), float(gpos[1]), z_t]
-    loose = plumb.AIRBORNE_TILT_DEG
-    snap, grip = {j: sim.qpos()[j] for j in ARM_JOINTS}, float(sim.qpos()["gripper"])
-
-    @probing
-    def _plan(sim, roll: float):
-        """(release, lean_deg, place, hover, over, down) for one wrist roll at the destination, or why there is none."""
-        try:
-            sim.set_qpos({"wrist_roll": roll}, hold=True)
-            place = plumb.ee_for_piece(sim, [dest_xy[0], dest_xy[1], piece_place_z], v_local, p_local)
-            if place is None:
-                return {"no_pose": sim.plumb_fail}
-            above = [place[0], place[1], place[2] + end]
-            hover = [place[0], place[1], max(z_t, above[2])]
-            sim.set_qpos(snap, hold=True)
-            over = plumb.plan(sim, [(low, plumb.LIFT_TILT_DEG), (up, loose), (hover, loose)], v_local, avoid, roll=roll)
-            if over is None:
-                return {"no_carry": sim.plumb_fail}
-            sim.set_qpos(over[-1], hold=True)
-            down = plumb.plan(sim, [(above, loose), (place, plumb.PLACE_TILT_DEG)], v_local, avoid, gap=plumb.PLUMB_LOWER_GAP_M)
-            if down is None:
-                return {"no_lower": sim.plumb_fail}
-            sim.set_qpos(down[-1], hold=False)
-            return _release_beside(sim, avoid, grip, release_open), plumb.max_lean_deg(sim, over + down, v_local), place, hover, over, down
-        finally:
-            sim.set_qpos({**snap, "gripper": grip}, hold=False)
-
     rolls = _carry_rolls(sim)
-    found = _plan(sim, rolls[0])
+    found = plan(rolls[0])
     roll = rolls[0]
     if isinstance(found, dict) or found[0] < release_open:
         kept = not isinstance(found, dict)
@@ -401,11 +444,17 @@ def _plumb_transport(
         if not kept:
             result["plumb"] = found
         for r in rolls[1:]:
-            got = _plan(sim, r)
+            got = plan(r)
             if not isinstance(got, dict):
                 ways[r] = got
                 if kept and got[0] >= release_open:
                     break  # turned only to open wider: the nearest roll that can is enough
+        for r in rolls:
+            if ways:
+                break  # the nearest roll with a lower crossing
+            got = plan(r, low=True)
+            if not isinstance(got, dict):
+                ways[r] = got
         if not ways:
             return None
         roll = min(ways, key=lambda r: (-ways[r][0], round(ways[r][1]), abs(r - rolls[0])))
@@ -413,9 +462,9 @@ def _plumb_transport(
     release, lean, place, hover, over, down = found
     result["plumb"] = "ok"
     result["carry_lean_deg"] = round(lean, 1)
-    result["carry_turn_deg"] = round(float(np.degrees(roll - snap["wrist_roll"])), 1)
+    result["carry_turn_deg"] = round(float(np.degrees(roll - turn_from)), 1)
     result["transport_path"] = "plumb"
-    result["transit_z"] = z_t
+    result["transit_z"] = float(hover[2])
     log_state(sim, "006_lift")
     plumb.follow(sim, over, plumb.PLUMB_SPEED_MPS)
     held = grasp_acquired(sim, tid)
@@ -724,8 +773,7 @@ def carry(m: Move, use_plumb: bool = True, legacy_fallback: bool = True):
 
     sim.on_step = _on_step
     plumbed = None
-    plumb_applies = not off_board and not sc.get("_from_nest") and sc.get("stop_after") != "lift"
-    if use_plumb and plumb_applies:
+    if use_plumb and carries_upright(m):
         plumbed = _plumb_transport(sim, tid, result, dest_xy, surface + place_hover, lift_z, obstacles, release_open)
         if plumbed is None and not legacy_fallback:
             result["failure_reason"] = "IK_NO_SOLUTION"

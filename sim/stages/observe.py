@@ -18,6 +18,7 @@ from pickup import (
     verify_piece,
 )
 from squares import nest_xyz, square_to_world
+import stages
 from stages import register
 from stages.types import Fail, Move
 
@@ -35,17 +36,24 @@ def _record_look_fail(sim, result: dict, fallback) -> None:
     result["failure_reason"] = "IK_NO_SOLUTION" if check in _IK_LOOK_CHECKS else "LOOK_FAIL"
 
 
-def _placed(sim, cfg: dict, tid: str, dest: str, dest_xy, surface: float, off_board: bool, xy_tol: float) -> tuple[bool, float | None]:
-    """Is the released piece where it should be, and how far off is it (mm)? The wrist camera judges when perceiving."""
+def _placed(sim, cfg: dict, tid: str, source: str, dest: str, dest_xy, surface: float, off_board: bool, xy_tol: float) -> tuple[bool, float | None]:
+    """Is the released piece where it should be, and how far off is it (mm)?
+
+    The wrist camera judges when perceiving: with a look at the square, or a scan
+    of the two squares if the arm cannot aim the camera at one so close to its base.
+    """
     xyz, quat = sim.object_pose(tid)
     if off_board:
         return bool(bowl_contains(xyz, dest_xy)), None
     if _perceiving(sim):
         look = verify_piece(sim, cfg, tid, dest)
-        if not look.get("seen"):
+        if not look["looked"]:
+            sim._moved_squares = {*(getattr(sim, "_moved_squares", None) or ()), source, dest}
+            stages.resolve(cfg)["board_observe"].scan(sim, cfg)
+        if tid not in sim.known:
             return False, None
-        standing = bool(look.get("upright"))
-        xyz, _ = sim.object_pose(tid)
+        xyz, quat = sim.object_pose(tid)
+        standing = bool(queen_upright(quat))
     else:
         standing = bool(queen_upright(quat, tilt_max=0.5) and object_on_board(sim, surface, object_id=tid))
     off = float(np.hypot(xyz[0] - dest_xy[0], xyz[1] - dest_xy[1]))
@@ -109,7 +117,7 @@ def confirm(m: Move):
     """Placed? The robot's own check (wrist look at the destination), then the final phase log."""
     sim, cfg, result, tid, surface, dest, dest_xy, off_board, retreated, high = m.sim, m.cfg, m.result, m.tid, m.surface, m.dest, m.dest_xy, m.off_board, m.retreated, m.high
     still_held = bool(grasp_acquired(sim, tid) and float(sim.object_pose(tid)[0][2]) > surface + 0.012)
-    placed, result["placed_off_mm"] = _placed(sim, cfg, tid, dest, dest_xy, surface, off_board, m.xy_tol)
+    placed, result["placed_off_mm"] = _placed(sim, cfg, tid, m.source, dest, dest_xy, surface, off_board, m.xy_tol)
     result["placement_success"] = placed and not still_held
     result["retreat_success"] = bool(retreated)
     if not retreated:

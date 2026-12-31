@@ -8,7 +8,7 @@ Grasp EE XY, close target, and empty-board opening stay frozen.
 
 from __future__ import annotations
 
-from itertools import combinations
+from itertools import chain, combinations
 
 import numpy as np
 
@@ -633,18 +633,29 @@ _UP = np.array([0.0, 0.0, 1.0])
 _CLIMB_STEP = 0.008
 
 
-def _climb(sim, pre, grasp, roll: float, gripper: float) -> list[dict] | None:
+# Lean added to a grip when the hand could not set the piece down at the least one, smallest first.
+_LEANS_RAD = tuple(np.radians(s * d) for d in range(3, 25, 3) for s in (1, -1))
+
+
+def _climb(sim, pre, grasp, roll: float, gripper: float, lean: float = 0.0) -> list[dict] | None:
     """Joint path from `pre` down to `grasp`, solved from the grasp up, or None.
 
-    The hand takes its least lean at the grasp and keeps that angle as far up
-    as the arm allows, so the jaws go down along the piece instead of
-    swinging through it.
+    The hand takes its least lean at the grasp, plus `lean` in the plane of the
+    arm and along the jaws, and keeps that angle as far up as the arm allows,
+    so the jaws go down along the piece instead of swinging through it.
     """
     sim.set_qpos({**sim.qpos(), "gripper": float(gripper), "wrist_roll": _clip_roll(sim, roll)}, hold=True)
     if not solve_ik_down(sim, grasp, lock_joints=("wrist_roll",)):
         return None
+    if lean:
+        q = sim.qpos()
+        sim.set_qpos({"wrist_flex": q["wrist_flex"] + lean}, hold=True)
     _, R = sim.site_pose("gripperframe")
     v_local = np.asarray(R, dtype=float).reshape(3, 3).T @ _UP
+    if lean:
+        v_local = np.array([v_local[0], v_local[1], 0.0]) / np.hypot(v_local[0], v_local[1])
+        if not _hold_angle(sim, grasp, v_local):
+            return None
     path = [sim.qpos()]
     pre, grasp = np.asarray(pre, dtype=float), np.asarray(grasp, dtype=float)
     n = max(1, int(np.ceil(np.linalg.norm(pre - grasp) / _CLIMB_STEP)))
@@ -727,6 +738,26 @@ def _level_pads_roll(sim, grasp, base_roll: float) -> float:
         if err < best_err - 1e-3:
             best_roll, best_err = cand, err
     return float(best_roll)
+
+
+@probing
+def _level_rolls(sim, grasp, roll: float, lean: float) -> list[float]:
+    """The wrist rolls, one per jaw side, that keep the jaws level when the hand takes `lean` more than its least lean."""
+    sim.set_qpos({"wrist_roll": roll}, hold=True)
+    if not solve_ik_down(sim, grasp, lock_joints=("wrist_roll",)):
+        return []
+    sim.set_qpos({"wrist_flex": sim.qpos()["wrist_flex"] + lean}, hold=True)
+    _, R = sim.site_pose("gripperframe")
+    lo, hi = sim.joint_limits()["wrist_roll"]
+    turn = float(np.arctan2(R[2, 2], R[2, 1]))
+    out = []
+    for r in (roll + s * turn + k * np.pi for s in (1, -1) for k in (-1, 0, 1)):
+        if not lo <= r <= hi or any(abs(r - x) < 0.02 for x in out):
+            continue
+        sim.set_qpos({"wrist_roll": r}, hold=True)
+        if abs(sim.site_pose("gripperframe")[1][2, 2]) < 0.01:
+            out.append(float(r))
+    return out
 
 
 def approach_xy_offsets(source: str | None, occ: dict[str, str], cfg: dict | None) -> list[tuple[float, float]]:
@@ -914,8 +945,9 @@ def _candidate_clear(
     require_extract: bool = True,
     target: str | None = None,
     margin: float | None = None,
+    lean: float = 0.0,
 ) -> dict:
-    """Plan and check one (pre, roll, aperture): {"status", "gap", "path_q", "drive_q"}.
+    """Plan and check one (pre, roll, aperture, lean): {"status", "gap", "path_q", "drive_q"}.
 
     status is 'ok', 'ik', 'self', 'collision', 'target', 'extract' or 'drive'.
     path_q goes from pre down to the grasp and drive_q from the current pose to
@@ -928,12 +960,12 @@ def _candidate_clear(
     margin = approach_margin_m(cfg) if margin is None else float(margin)
     start = {**sim.qpos(), "gripper": float(gripper)}
     tgt = [target] if target else []
-    path = _climb(sim, pre, grasp, roll, gripper)
+    path = _climb(sim, pre, grasp, roll, gripper, lean)
     dip = 0.0 if path is None else SELF_MARGIN - _jaws_over_board(sim, path[-1])
     if dip > 0.0:
         # A leaning hand holds one jaw corner lower than the other: grip that much higher.
         grasp = np.asarray(grasp, dtype=float) + [0.0, 0.0, dip]
-        path = _climb(sim, pre, grasp, roll, gripper)
+        path = _climb(sim, pre, grasp, roll, gripper, lean)
     if path is None:
         return {"status": "ik"}
     if _jaws_over_board(sim, path[-1]) < _HARD_MARGIN:
@@ -984,8 +1016,14 @@ def plan_approach(
     grasp_for_roll=None,
     target: str | None = None,
     margin: float | None = None,
+    carries=None,
 ) -> dict:
     """First approach that touches nothing, as the joint path the arm then follows.
+
+    `carries(q_grasp, low)` says if the piece could be carried upright to its
+    destination from a grip, above every piece or with `low` between them. If
+    not from the first clear grip, the others are asked, then grips with more
+    lean, then all of them with `low`. If none can, the first clear grip is used.
 
     Candidates: wrist-roll × aperture, then the same at a few pregrasp XY
     offsets away from occupied neighbors. Grasp XY is frozen. A candidate must
@@ -1120,6 +1158,7 @@ def plan_approach(
             "ok": True,
             **({"degraded": True} if degraded else {}),
             "roll": float(c["roll"]),
+            "lean_deg": round(float(np.degrees(c["lean"])), 1),
             "gripper": float(c["gripper"]),
             "tried": tried,
             "reachable": reachable,
@@ -1134,16 +1173,32 @@ def plan_approach(
             "drive_q": c["drive_q"],
         }
 
-    for dx, dy, crank, roll, gripper in ordered:
+    def leaned():
+        for lean in _LEANS_RAD:
+            for r in _level_rolls(sim, grasp, base_roll, lean):
+                for g in grippers:
+                    yield lean, (0.0, 0.0, len(ordered), r, g)
+
+    clear: dict[tuple[float, float], dict] = {}  # grips the piece cannot be carried upright from above every piece
+    for lean, (dx, dy, crank, roll, gripper) in chain(((0.0, c) for c in ordered), leaned()):
+        if lean and not clear:
+            break  # more lean is for setting the piece down, not for reaching it
+        if (lean, roll) in clear or (clear and (dx, dy) != (0.0, 0.0)):
+            continue
         tried += 1
         pre_i, grasp_i = pre_at(dx, dy), grasp_at(roll)
         restore()
         cand = _candidate_clear(
             sim, pre_i, grasp_i, neighbors, gripper, roll, pieces, z_safe, cfg,
-            require_extract=require_extract and bool(neighbors), target=target, margin=margin,
+            require_extract=require_extract and bool(neighbors), target=target, margin=margin, lean=lean,
         )
-        cand.update(roll=roll, gripper=gripper, rank=crank, pre=pre_i, dxdy=(dx, dy))
+        cand.update(roll=roll, gripper=gripper, rank=crank, pre=pre_i, dxdy=(dx, dy), lean=lean)
         status = cand["status"]
+        if status == "ok" and carries is not None:
+            restore()
+            if not carries(cand["path_q"][-1], False):
+                status = "carry"
+                clear[lean, roll] = cand
         status_count[status] = status_count.get(status, 0) + 1
         if status != "ik":
             reachable += 1
@@ -1154,6 +1209,12 @@ def plan_approach(
         if status == "collision" and "path_q" in cand and (near_miss is None or cand["gap"] > near_miss["gap"]):
             near_miss = cand
 
+    for cand in clear.values():
+        restore()
+        if carries(cand["path_q"][-1], True):
+            return found(cand)
+    if clear:
+        return found(next(iter(clear.values())))
     restore()
     if near_miss is not None and not lock_roll:
         # Nothing keeps the preferred margin; take the widest near-miss that

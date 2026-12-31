@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from clearance import SELF_MARGIN, _self_pair, neighbor_approach_gap, self_gap
+from clearance import SELF_MARGIN, _min_gap, _self_pair, neighbor_approach_gap, self_gap
 from drive import follow_path
 from ik import ARM_JOINTS, EE_SITE, solve_ik_down
 from mj import probing
@@ -183,6 +183,45 @@ def max_lean_deg(sim, chain: list[dict], v_local) -> float:
         lean = max(lean, _tilt_deg(sim, v_local))
     sim.set_qpos({n: snap[n] for n in ARM_JOINTS}, hold=True)
     return lean
+
+
+@probing
+def held_hit(sim, tid: str, chain: list[dict], avoid: list[str]) -> dict | None:
+    """First place along `chain` where the held piece comes closer than PLUMB_GAP_M to another piece or the board, or None.
+
+    The arm is at the grip. The piece starts on the board, so there it only has
+    to keep rising. Puts the arm and the piece back.
+    """
+    import mujoco
+
+    snap = sim.qpos()
+    xyz, quat = (np.array(v, dtype=float) for v in sim.object_pose(tid))
+
+    def pose():
+        p, R = sim.site_pose(EE_SITE)
+        return np.asarray(p, dtype=float), np.asarray(R, dtype=float).reshape(3, 3)
+
+    p0, R0 = pose()
+    turn, last = np.zeros(4), {}
+    try:
+        for q in chain:
+            sim.set_qpos(q, hold=True)
+            p, R = pose()
+            mujoco.mju_mat2Quat(turn, (R @ R0.T).ravel())
+            now = np.zeros(4)
+            mujoco.mju_mulQuat(now, turn, quat)
+            sim.believe(tid, p + R @ R0.T @ (xyz - p0), now)
+            for others in (avoid, ["board"]):
+                if not others:
+                    continue
+                g = _min_gap(sim, (tid,), others)
+                if g < PLUMB_GAP_M and g < last.get(others[0], g) - 1e-4:
+                    return {"why": "held piece", "z": round(float(p[2]), 3), "mm": round(g * 1000, 1)}
+                last[others[0]] = g
+        return None
+    finally:
+        sim.believe(tid, xyz, quat)
+        sim.set_qpos({n: snap[n] for n in ARM_JOINTS}, hold=True)
 
 
 def _pad_xyz(sim, geom: str) -> np.ndarray:

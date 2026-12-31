@@ -26,6 +26,7 @@ from pickup import (
 )
 from sensor import wrist_sees_point
 from stages import register
+from stages.carry import can_carry_upright, carries_upright
 from stages.types import Fail, Move
 
 
@@ -196,9 +197,10 @@ def run(m: Move, planner=plan_approach):
         scenario=sc,
         grasp_for_roll=_grasp_for_roll,
         target=tid,
+        carries=(lambda q, low: can_carry_upright(sim, m, q, low)) if carries_upright(m) else None,
     )
     pre = list(approach["pre"])
-    _plan_keys = ("ok", "roll", "gripper", "tried", "reachable", "rank", "reason", "pre_offset_xy", "block", "statuses", "degraded", "min_gap_mm")
+    _plan_keys = ("ok", "roll", "lean_deg", "gripper", "tried", "reachable", "rank", "reason", "pre_offset_xy", "block", "statuses", "degraded", "min_gap_mm")
     result["approach_plan"] = {k: approach.get(k) for k in _plan_keys}
     if not approach["ok"]:
         result["failure_reason"] = (
