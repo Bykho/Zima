@@ -489,8 +489,10 @@ def neighbor_approach_gap(sim, neighbors: list[str]) -> float:
 
 
 # Arm links that can reach each other. Neighbouring links touch at their joint,
-# and every other pair stays apart over the whole joint range.
+# and every other pair stays apart over the whole joint range. The board is as
+# fixed as the base, and only the jaws have any business near it.
 _SELF_PAIRS = (
+    (("board",), ["upper_arm", "lower_arm", "wrist", "camera_mount"]),
     (("base", "shoulder"), ["lower_arm", "wrist", "gripper", "moving_jaw_so101_v1", "camera_mount"]),
     (("upper_arm",), ["wrist", "gripper", "moving_jaw_so101_v1", "camera_mount"]),
 )
@@ -537,13 +539,14 @@ def check_base_clear(sim) -> None:
 
 
 def self_gap(sim) -> float:
-    """Min gap between arm links that can touch each other, camera included."""
+    """Min gap between arm links that can touch each other, and from the links and camera to the board."""
     return min(_min_gap(sim, a, b) for a, b in _SELF_PAIRS)
 
 
 def arm_nearest(sim) -> dict:
-    """The closest arm part and whatever it is closest to: another arm part, a known piece or the board."""
-    pairs = [_self_pair(sim), closest_pair(sim, APPROACH_BODIES, [*obstacle_bodies(sim), "board"])]
+    """The closest arm part and whatever it is closest to: another arm part, the board or a piece it is not handling."""
+    others = [*obstacle_bodies(sim, skip={getattr(sim, "target_id", None)}), "board"]
+    pairs = [_self_pair(sim), closest_pair(sim, APPROACH_BODIES, others)]
     return min((p for p in pairs if p), key=lambda p: p["clearance_mm"])
 
 
@@ -555,7 +558,7 @@ def _self_pair(sim) -> dict:
 def drive_hit(sim, path: list[dict], pieces: list[str] = (), rule=None) -> dict | None:
     """What a joint-space drive from the current pose through `path` comes too close to, or None.
 
-    Arm links keep SELF_MARGIN from each other and DRIVE_MARGIN from `pieces`.
+    Arm links keep SELF_MARGIN from each other and the board, and DRIVE_MARGIN from `pieces`.
     A drive that starts closer than that may leave, not get closer. `rule` is an
     extra check of each pose that returns a hit or None. Leaves the arm where it was.
     """

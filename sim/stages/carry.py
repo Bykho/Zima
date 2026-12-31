@@ -20,6 +20,7 @@ from clearance import (
     transit_clearances,
     transit_nontarget_hit,
 )
+from drive import follow_path
 from ik import CARRY_ORI_WEIGHT, EE_SITE, gripper_tilt_deg, move_lin, solve_ik, solve_ik_down
 from mj import ARM_JOINTS, Sim, probing
 from pickup import (
@@ -408,19 +409,12 @@ def _plumb_transport(
 
 
 def _roll_holding(sim: Sim, target_roll: float) -> bool:
-    """Roll the wrist under physics while every other ctrl (the gripper
-    squeeze in particular) stays exactly as the close left it. False, with
+    """Roll the wrist under physics while the gripper squeeze stays exactly as the close left it. False, with
     nothing moved, if the arm would touch itself."""
     if drive_hit(sim, [{"wrist_roll": float(target_roll)}]) is not None:
         return False
-    aid = sim._act["wrist_roll"]
-    cur = float(sim.qpos()["wrist_roll"])
-    n = max(20, int(max(0.3, 0.4 * abs(target_roll - cur)) / sim.dt))
-    for i in range(n):
-        u = (i + 1) / n
-        u = u * u * (3 - 2 * u)
-        sim.data.ctrl[aid] = cur + (target_roll - cur) * u
-        sim.step()
+    turn = abs(target_roll - float(sim.qpos()["wrist_roll"]))
+    follow_path(sim, [{"wrist_roll": float(target_roll)}], max(0.3, 0.4 * turn))
     sim.step(10)
     return True
 
