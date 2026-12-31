@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT / "sim"))
 import evaluate_move
 import stages
 from episode import occupancy_text, play_move
+from scan import ScanCoverError
 from mj import Sim, load_config
 from pickup import FULL_BOARD_XML, seed_vertical
 from robot import WALLS, open_robot, world_of
@@ -69,8 +70,11 @@ def _fail_detail(result: dict) -> str | None:
     if result.get("success"):
         return None
     reason = result.get("failure_reason") or result.get("error")
-    if reason in ("BAD_MOVE", "EMPTY_SRC"):
+    if reason == "BAD_MOVE":
         return None
+    if reason == "EMPTY_SRC":
+        occ = result.get("occupancy")
+        return occ if occ else None
     lines: list[str] = []
     check, target = result.get("failure_check"), result.get("failure_target")
     if check or target:
@@ -264,9 +268,15 @@ def main() -> int:
                     parse_move(joined)
                 except ValueError:
                     continue
-                result = _run_move(sim, cfg, joined, viewer)
+                try:
+                    result = _run_move(sim, cfg, joined, viewer)
+                except ScanCoverError as exc:
+                    print(f"FAIL  scan  {exc}")
+                    code = 1
+                    break
                 if not result["ok"]:
                     code = 1
+                    break
                 buf = []
             if buf:
                 print(f"FAIL  unused tokens: {' '.join(buf)}  parse")
@@ -298,7 +308,12 @@ def main() -> int:
                 if cmd in ("help", "?"):
                     print("e2 e4  |  board  |  reset  |  quit")
                     continue
-                result = _run_move(sim, cfg, line, viewer)
+                try:
+                    result = _run_move(sim, cfg, line, viewer)
+                except ScanCoverError as exc:
+                    print(f"FAIL  scan  {exc}")
+                    code = 1
+                    continue
                 if not result["ok"]:
                     code = 1
     finally:
