@@ -25,6 +25,7 @@ from __future__ import annotations
 import numpy as np
 
 from clearance import SELF_MARGIN, _self_pair, neighbor_approach_gap, self_gap
+from drive import follow_path
 from ik import ARM_JOINTS, EE_SITE, solve_ik_down
 from mj import probing
 from robot import PAD_GEOMS
@@ -242,27 +243,12 @@ def retreat(sim, avoid: list[str], z_up: float, jaw_clear_m: float, touching=Non
 
 
 def follow(sim, chain: list[dict], speed: float, guard=None) -> bool:
-    """Track the chain with ctrl only, one smooth accel/decel over the whole path."""
+    """Follow the chain with one smooth accel/decel over the whole path, at `speed` or as fast as the servos can."""
     if not chain:
         return True
-    q0 = sim.qpos()
-    path = [{n: float(q0[n]) for n in ARM_JOINTS}, *chain]
-    length = PLUMB_STEP_M * len(chain)
-    n = max(8, int(np.ceil(length / speed / sim.dt)))
-    last = len(path) - 1
-    for i in range(n):
-        u = (i + 1) / n
-        s = (u * u * (3 - 2 * u)) * last
-        k = min(int(s), last - 1)
-        f = s - k
-        sim.set_ctrl({j: path[k][j] + (path[k + 1][j] - path[k][j]) * f for j in ARM_JOINTS})
-        sim.step()
-        if guard is not None:
-            hit = guard()
-            if hit:
-                sim._last_abort = hit
-                sim.hold(sim.qpos())
-                return False
+    path = [{j: q[j] for j in ARM_JOINTS} for q in chain]
+    if not follow_path(sim, path, max(8 * sim.dt, PLUMB_STEP_M * len(path) / speed), guard=guard):
+        return False
     sim.hold(path[-1])
     sim.step(20)
     return True

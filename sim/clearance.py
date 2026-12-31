@@ -8,10 +8,12 @@ Grasp EE XY, close target, and empty-board opening stay frozen.
 
 from __future__ import annotations
 
+from itertools import combinations
+
 import numpy as np
 
 from ik import solve_ik, solve_ik_down
-from mj import probing
+from mj import ARM_JOINTS, probing
 from occupancy import neighbor_occupancy
 from robot import MIN_OPEN_RAD
 from squares import parse_square
@@ -496,10 +498,16 @@ SELF_MARGIN = 0.002
 DRIVE_MARGIN = 0.004
 _TRANSIT_ABOVE_M = 0.04
 _DRIVE_STEP_RAD = 0.04
+# Which joints move first when all together is blocked: every split of the arm joints in two, fewest first.
+_JOINTS_FIRST = [c for r in range(1, len(ARM_JOINTS)) for c in combinations(ARM_JOINTS, r)]
 
 
 class ArmBlockedError(RuntimeError):
     """The arm cannot move without touching itself, the board or a piece. The message names both parts."""
+
+
+class ArmOffPathError(ArmBlockedError):
+    """The arm left the path that was checked and did not come back."""
 
 
 _PAN_STEP_RAD = 0.02
@@ -533,17 +541,23 @@ def self_gap(sim) -> float:
     return min(_min_gap(sim, a, b) for a, b in _SELF_PAIRS)
 
 
+def arm_nearest(sim) -> dict:
+    """The closest arm part and whatever it is closest to: another arm part, a known piece or the board."""
+    pairs = [_self_pair(sim), closest_pair(sim, APPROACH_BODIES, [*obstacle_bodies(sim), "board"])]
+    return min((p for p in pairs if p), key=lambda p: p["clearance_mm"])
+
+
 def _self_pair(sim) -> dict:
     return min((closest_pair(sim, a, b) for a, b in _SELF_PAIRS), key=lambda p: p["clearance_mm"])
 
 
 @probing
-def drive_hit(sim, path: list[dict], pieces: list[str] = ()) -> dict | None:
+def drive_hit(sim, path: list[dict], pieces: list[str] = (), rule=None) -> dict | None:
     """What a joint-space drive from the current pose through `path` comes too close to, or None.
 
     Arm links keep SELF_MARGIN from each other and DRIVE_MARGIN from `pieces`.
-    A drive that starts closer than that may leave, not get closer. Leaves the
-    arm where it was.
+    A drive that starts closer than that may leave, not get closer. `rule` is an
+    extra check of each pose that returns a hit or None. Leaves the arm where it was.
     """
     pieces = list(pieces)
     start = a = sim.qpos()
@@ -559,6 +573,8 @@ def drive_hit(sim, path: list[dict], pieces: list[str] = ()) -> dict | None:
                 hit = _self_pair(sim)
             elif pieces and neighbor_approach_gap(sim, pieces) < piece_floor:
                 hit = closest_pair(sim, APPROACH_BODIES, pieces)
+            elif rule is not None:
+                hit = rule()
             if hit:
                 sim.set_qpos(start, hold=False)
                 return hit
@@ -582,23 +598,25 @@ def _rise(sim, z: float) -> list[dict]:
 
 
 @probing
-def plan_drive(sim, goal: dict, pieces: list[str], z_safe: float, above: list[dict] = ()) -> list[dict] | None:
+def plan_drive(sim, goal: dict, pieces: list[str], z_safe: float, above: list[dict] = (), rule=None) -> list[dict] | None:
     """Joint waypoints from the current pose to `goal` that touch nothing, or None.
 
     Straight there, else up to z_safe first, else also down through `above`
-    (poses over the goal, highest first). None leaves the hit in sim._drive_hit.
+    (poses over the goal, highest first), else some joints before the others.
+    None leaves the hit in sim._drive_hit. `rule` as in drive_hit.
     """
     rise = _rise(sim, z_safe)
     routes = [[goal], [*rise, goal]]
     for k in range(len(above) - 1, -1, -1):
         routes += [[*above[k:], goal], [*rise, *above[k:], goal]]
-    first = None
+    routes += [[{j: goal[j] for j in first}, goal] for first in _JOINTS_FIRST]
+    blocked = None
     for route in routes:
-        hit = drive_hit(sim, route, pieces)
+        hit = drive_hit(sim, route, pieces, rule)
         if hit is None:
             return route
-        first = first or hit
-    sim._drive_hit = first
+        blocked = blocked or hit
+    sim._drive_hit = blocked
     return None
 
 

@@ -42,6 +42,7 @@ from mj import ARM_JOINTS, DEBUG_DIR, Sim, load_config, probing
 from clearance import (
     APPROACH_BODIES,
     ArmBlockedError,
+    ArmOffPathError,
     CAMERA_BODIES,
     SELF_MARGIN,
     _WORKSPACE_R_M,
@@ -55,6 +56,7 @@ from clearance import (
     plan_drive,
     self_gap,
 )
+from drive import follow_path
 from perception import estimate_target_pose, observe_piece
 from piece_fit import fit_upright_xy, piece_shape
 from sensor import capture as capture_wrist, robot_blocks_view, wrist_sees_point
@@ -473,14 +475,8 @@ def _pitch_path(sim: Sim, flex_goal: float, n: int) -> list[dict]:
 
 def _drive_arm(sim: Sim, path: list[dict], gripper: float, duration: float, until=None) -> bool:
     """Servo the arm through joint waypoints under physics, gripper target fixed. False if `until()` fails."""
-    steps = max(8, int(round(duration / max(sim.dt, 1e-6) / max(1, len(path)))))
     for q in path:
-        start = {j: float(sim.qpos()[j]) for j in ARM_JOINTS}
-        for k in range(1, steps + 1):
-            u = k / steps
-            u = u * u * (3 - 2 * u)
-            sim.set_ctrl({**{j: start[j] + (q[j] - start[j]) * u for j in ARM_JOINTS}, "gripper": float(gripper)})
-            sim.step()
+        follow_path(sim, [q], max(8 * sim.dt, duration / len(path)), gripper=gripper)
         if until is not None and not until():
             return False
     sim.set_ctrl({**path[-1], "gripper": float(gripper)} if path else {"gripper": float(gripper)})
@@ -942,15 +938,7 @@ def _move_q_hold(sim: Sim, goal_arm: dict, closed: float, duration: float = 0.6)
     """
     if drive_hit(sim, [{j: goal_arm[j] for j in ARM_JOINTS}]) is not None:
         return False
-    start = {n: sim.qpos()[n] for n in ARM_JOINTS}
-    n = max(24, int(float(duration) / sim.dt))
-    for i in range(n):
-        u = (i + 1) / n
-        u = u * u * (3 - 2 * u)
-        cmd = {j: start[j] + (goal_arm[j] - start[j]) * u for j in ARM_JOINTS}
-        cmd["gripper"] = float(closed)
-        sim.set_ctrl(cmd)
-        sim.step()
+    follow_path(sim, [{j: goal_arm[j] for j in ARM_JOINTS}], max(24 * sim.dt, float(duration)), gripper=closed)
     sim.hold({**{j: goal_arm[j] for j in ARM_JOINTS}, "gripper": float(closed)})
     sim.step(8)
     return True
@@ -1851,7 +1839,13 @@ def execute_move(sim: Sim, cfg: dict, spawn_xy=None, scenario: dict | None = Non
     steps = (P["observe"].locate, P["grasp_plan"].plan, P["approach"].run, P["close"].close,
              P["carry"].carry, P["release"].release, P["retreat"].back_off)
     for step in steps:
-        out = step(m)
+        try:
+            out = step(m)
+        except ArmOffPathError as exc:
+            result["failure_reason"] = "ARM_OFF_PATH"
+            result["failure_check"] = str(exc)
+            log_state(sim, "fail_off_path", extra={"check": str(exc)})
+            out = Fail(getattr(sim, "_pickup_phase", None) or "drive", result["failure_reason"])
         if out is not None:
             return _end(out)
     out = P["observe"].confirm(m)
