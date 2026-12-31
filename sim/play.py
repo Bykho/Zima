@@ -273,9 +273,11 @@ def main() -> int:
                 except ScanCoverError as exc:
                     print(f"FAIL  scan  {exc}")
                     code = 1
+                    buf = []
                     break
                 if not result["ok"]:
                     code = 1
+                    buf = []
                     break
                 buf = []
             if buf:
