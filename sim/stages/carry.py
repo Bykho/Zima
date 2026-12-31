@@ -19,7 +19,7 @@ from clearance import (
     transit_clearances,
     transit_nontarget_hit,
 )
-from ik import CARRY_ORI_WEIGHT, EE_SITE, gripper_tilt_deg, move_lin, solve_ik_down
+from ik import CARRY_ORI_WEIGHT, EE_SITE, gripper_tilt_deg, move_lin, solve_ik, solve_ik_down
 from mj import ARM_JOINTS, Sim, probing
 from pickup import (
     _chain_ik_ok,
@@ -81,6 +81,7 @@ def _carry_lin(
     hold: tuple[str, ...],
     extract: tuple[str, ...],
     ori_weight: float = CARRY_ORI_WEIGHT,
+    reroll: bool = True,
 ) -> bool:
     """Carry/place Cartesian move: keep the piece upright, else lock the close wrist."""
     if move_lin(
@@ -93,9 +94,15 @@ def _carry_lin(
         ori_weight=ori_weight,
     ):
         return True
-    return move_lin(
+    if move_lin(
         sim, target, duration=duration, physics=True, n_wp=n_wp, lock_joints=extract
-    )
+    ):
+        return True
+    if not reroll or "wrist_roll" not in hold:
+        return False
+    if not _roll_to_reach_point(sim, target, hold, extract, ori_weight):
+        return False
+    return _carry_lin(sim, target, duration, n_wp, hold, extract, ori_weight, reroll=False)
 
 
 def _level_pinch_axis(sim: Sim) -> float:
@@ -393,6 +400,152 @@ def _touching_board(sim: Sim, tid: str):
     return "board" if any(h.get("other") == "board" for h in sim.contacts_with(tid)) else None
 
 
+def _carry_rolls(sim: Sim) -> list[float]:
+    """Wrist rolls from the current angle outward, including both stops."""
+    lo, hi = (float(v) for v in sim.model.jnt_range[sim._joint["wrist_roll"]])
+    cur = float(sim.qpos()["wrist_roll"])
+    step = 0.20
+    n = max(2, int(np.ceil((hi - lo) / step)) + 1)
+    rolls = [cur, lo, hi]
+    rolls.extend(float(v) for v in np.linspace(lo, hi, n))
+    ordered: list[float] = []
+    for roll in sorted(rolls, key=lambda v: abs(v - cur)):
+        if all(abs(roll - prev) > 1e-3 for prev in ordered):
+            ordered.append(float(np.clip(roll, lo, hi)))
+    return ordered
+
+
+def _point_ik_ok(sim: Sim, target, lock: tuple[str, ...], extract: tuple[str, ...], ori_weight: float) -> bool:
+    """Same accept test the carry move uses. The 7.5 mm limit stays in solve_ik."""
+    snap = sim.qpos()
+    try:
+        if solve_ik(sim, target, lock_joints=lock, ori_weight=ori_weight):
+            return True
+        return bool(solve_ik(sim, target, lock_joints=extract, ori_weight=0.0))
+    finally:
+        sim.set_qpos(snap, hold=True)
+
+
+def _chain_reaches(
+    sim: Sim,
+    goal,
+    lock: tuple[str, ...],
+    cfg: dict,
+    n_wp: int,
+    obstacles=None,
+    skip=None,
+) -> bool:
+    """True if this wrist roll can carry to goal under the existing IK accept."""
+    goal = np.asarray(goal, dtype=float)
+    skip = set(skip or ())
+    start, _ = sim.site_pose(EE_SITE)
+    for ori, lk_extra in ((CARRY_ORI_WEIGHT, ()), (0.0, ("wrist_flex",))):
+        for wps, lk, _label in _carry_candidates(start, goal, cfg, n_wp, lock):
+            use = tuple(dict.fromkeys((*lk, *lk_extra)))
+            if _chain_ik_ok(sim, wps, use, obstacles=obstacles, skip=skip, ori_weight=ori):
+                return True
+    extract = tuple(dict.fromkeys((*lock, "wrist_flex")))
+    if _point_ik_ok(sim, goal, lock, extract, CARRY_ORI_WEIGHT):
+        return True
+    low_z = min(float(goal[2]), 0.06)
+    if float(goal[2]) > low_z + 0.008:
+        low = [float(goal[0]), float(goal[1]), low_z]
+        if _point_ik_ok(sim, low, lock, extract, CARRY_ORI_WEIGHT):
+            return True
+    return False
+
+
+def _roll_holding_if_held(sim: Sim, target_roll: float) -> bool:
+    """Turn the wrist to target_roll and keep the jaws squeezed. False if the piece is lost."""
+    if not grasp_acquired(sim):
+        return False
+    _roll_holding(sim, target_roll)
+    return grasp_acquired(sim)
+
+
+def _choose_carry_roll(
+    sim: Sim,
+    reaches,
+) -> bool:
+    """If the current roll cannot reach, roll to the nearest one that can.
+
+    The piece stays held. Returns True only when the wrist actually turned
+    onto a reaching roll.
+    """
+    cur = float(sim.qpos()["wrist_roll"])
+    chosen = None
+    current_reaches = False
+    ctrl0 = sim.data.ctrl.copy()
+    with sim.probe():
+        try:
+            current_reaches = bool(reaches(cur))
+            if not current_reaches:
+                for roll in _carry_rolls(sim):
+                    if abs(roll - cur) < 1e-3:
+                        continue
+                    if reaches(roll):
+                        chosen = roll
+                        break
+        finally:
+            sim.data.ctrl[:] = ctrl0
+    if current_reaches or chosen is None:
+        return False
+    return _roll_holding_if_held(sim, chosen)
+
+
+def _roll_to_reach_point(
+    sim: Sim,
+    target,
+    hold: tuple[str, ...],
+    extract: tuple[str, ...],
+    ori_weight: float,
+) -> bool:
+    """Choose a wrist roll that reaches this carry point when the current roll cannot."""
+
+    def reaches(roll: float) -> bool:
+        snap = sim.qpos()
+        try:
+            sim.set_qpos({"wrist_roll": float(roll)}, hold=False)
+            return _point_ik_ok(sim, target, hold, extract, ori_weight)
+        finally:
+            sim.set_qpos(snap, hold=True)
+
+    return _choose_carry_roll(sim, reaches)
+
+
+def _roll_to_reach_chain(
+    sim: Sim,
+    goal,
+    lock: tuple[str, ...],
+    cfg: dict,
+    n_wp: int,
+    obstacles=None,
+    skip=None,
+) -> bool:
+    """Choose a wrist roll that can carry to goal when the current roll cannot."""
+
+    def reaches(roll: float) -> bool:
+        snap = sim.qpos()
+        try:
+            sim.set_qpos({"wrist_roll": float(roll)}, hold=False)
+            return _chain_reaches(sim, goal, lock, cfg, n_wp, obstacles=obstacles, skip=skip)
+        finally:
+            sim.set_qpos(snap, hold=True)
+
+    return _choose_carry_roll(sim, reaches)
+
+
+def _held_carry_goal(sim: Sim, tid: str, dest_xy) -> np.ndarray:
+    """EE point that puts the held piece on dest, from the pose after a roll."""
+    gpos, _ = sim.site_pose(EE_SITE)
+    q_hold, _ = sim.object_pose(tid)
+    delta = np.asarray(dest_xy[:2], dtype=float) - np.asarray(q_hold[:2], dtype=float)
+    return np.array(
+        [float(gpos[0] + delta[0]), float(gpos[1] + delta[1]), float(gpos[2])],
+        dtype=float,
+    )
+
+
 def _transport_to(
     sim: Sim,
     goal,
@@ -402,6 +555,9 @@ def _transport_to(
     duration: float,
     obstacles=None,
     skip=None,
+    tid: str | None = None,
+    dest_xy=None,
+    reroll: bool = True,
 ) -> tuple[bool, str]:
     """Carry EE to goal XY. Probe candidates before moving so a failed line does not drop the piece."""
     goal = np.asarray(goal, dtype=float)
@@ -420,14 +576,34 @@ def _transport_to(
                 return True, label
             moved = True
             break
-    if _carry_lin(sim, goal, duration, max(8, n_wp), lock, extract):
+    if _carry_lin(sim, goal, duration, max(8, n_wp), lock, extract, reroll=False):
         return True, "straight"
     # Near-base dest: a 10 cm hover is often dead while a low pinch is not.
     low_z = min(float(goal[2]), 0.06)
     if float(goal[2]) > low_z + 0.008:
         low = [float(goal[0]), float(goal[1]), low_z]
-        if _carry_lin(sim, low, duration, max(8, n_wp), lock, extract):
+        if _carry_lin(sim, low, duration, max(8, n_wp), lock, extract, reroll=False):
             return True, "low"
+    if (
+        reroll
+        and "wrist_roll" in lock
+        and _roll_to_reach_chain(sim, goal, lock, cfg, n_wp, obstacles=obstacles, skip=skip)
+    ):
+        if tid is not None and dest_xy is not None:
+            goal = _held_carry_goal(sim, tid, dest_xy)
+        return _transport_to(
+            sim,
+            goal,
+            lock,
+            cfg,
+            n_wp,
+            duration,
+            obstacles=obstacles,
+            skip=skip,
+            tid=tid,
+            dest_xy=dest_xy,
+            reroll=False,
+        )
     return False, "straight"
 
 
@@ -632,7 +808,18 @@ def carry(m: Move, use_plumb: bool = True, legacy_fallback: bool = True):
         xy_dist = float(np.linalg.norm(delta))
         n_xy = max(10, int(np.ceil(xy_dist / 0.02)))
         log_state(sim, "007_transport")
-        ok, how = _transport_to(sim, carry, hold, cfg, n_xy, max(1.5, 0.4 * n_xy), obstacles=clutter, skip={tid})
+        ok, how = _transport_to(
+            sim,
+            carry,
+            hold,
+            cfg,
+            n_xy,
+            max(1.5, 0.4 * n_xy),
+            obstacles=clutter,
+            skip={tid},
+            tid=tid,
+            dest_xy=dest_xy,
+        )
         result["transport_detour"] = how
         if not ok:
             result["failure_reason"] = "IK_FAILURE"
